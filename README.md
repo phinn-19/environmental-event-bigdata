@@ -4,7 +4,7 @@
 
 **Trạng thái bản bàn giao người 3:** có các module ingestion/processing/event/dashboard và lớp tự động hóa Event theo snapshot. Chưa kiểm chứng end-to-end dữ liệu thật hoặc tích hợp lịch chạy raw-to-silver. Các contract v1/v1.1 vẫn cần nhóm duyệt.
 
-**Chạy Event Detection tự động:** xem [hướng dẫn người 3](docs/MEMBER3_AUTOMATION.md). Lệnh `python -m src.events.cli watch` nhận snapshot đã công bố từ người 2; `python -m src.processing.cli run-curated --batch-id ... --sequence ...` tạo snapshot từ Silver hoàn chỉnh. Không dùng `main.py run` cho luồng này.
+**Chạy Event Detection tự động:** xem [hướng dẫn người 3](docs/MEMBER3_AUTOMATION.md), [hướng dẫn chạy E2E local](docs/local_e2e_runbook.md) (`scripts/run_e2e_local.ps1`), và [adapter HF đa ngày](docs/cloud_handoff_adapter.md). Lệnh `python -m src.events.cli watch` nhận snapshot đã công bố từ người 2; `python -m src.processing.cli run-curated --batch-id ... --sequence ...` tạo snapshot từ Silver hoàn chỉnh. Không dùng `main.py run` cho luồng này.
 
 ## Quick start — Windows PowerShell (Python 3.12.x)
 
