@@ -23,7 +23,12 @@ class TestFirmsSilver(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         # Doc danh sach CSV da duoc manifest xac minh
-        paths, _ = verified_firms_files(ROOT, "data")
+        paths_by_header, _ = verified_firms_files(ROOT, "data")
+        paths = [
+            path
+            for group in paths_by_header.values()
+            for path in group
+        ]
 
         cls.raw_records = []
 
