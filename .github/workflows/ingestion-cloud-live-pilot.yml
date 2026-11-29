@@ -38,6 +38,7 @@ concurrency:
 
 jobs:
   one-day-openaq:
+    if: github.ref == 'refs/heads/develop'
     name: Restore; review; optionally acquire and publish one OpenAQ day
     runs-on: ubuntu-24.04
     timeout-minutes: 20

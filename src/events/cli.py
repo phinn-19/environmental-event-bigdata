@@ -188,8 +188,8 @@ def main(argv=None):
 
     parser.add_argument(
         "command",
-        choices=["aq-preview"],
-        help="Run AQ detection using curated Parquet",
+        choices=["aq-preview", "run", "watch", "publish", "fixture-run"],
+        help="Preview, publish a completed snapshot, run pending batches, watch, or test fixtures",
     )
 
     parser.add_argument(
@@ -198,6 +198,11 @@ def main(argv=None):
         help="Path to project configuration",
     )
 
+    parser.add_argument("--batches-dir", default="data/curated_batches")
+    parser.add_argument("--curated-dir", default=None)
+    parser.add_argument("--batch-id")
+    parser.add_argument("--sequence", type=int)
+    parser.add_argument("--interval", type=float, default=30)
     args = parser.parse_args(argv)
 
     config_path = Path(args.config)
@@ -208,7 +213,32 @@ def main(argv=None):
     if args.command == "aq-preview":
         return run_aq_preview(config_path)
 
-    return 2
+    import logging
+    from src.events.handoff import atomic_json, publish_snapshot
+    from src.events.pipeline import fixture_events, run_pending, watch
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    config = validate_config(config_path)
+    batches = ROOT / args.batches_dir
+    output = ROOT / config["storage"]["events"]
+    if args.command == "publish":
+        if not args.batch_id or args.sequence is None:
+            parser.error("publish requires --batch-id and --sequence")
+        manifest = publish_snapshot(ROOT / (args.curated_dir or config["storage"]["curated"]),
+                                    batches, args.batch_id, args.sequence)
+        print(f"Published {manifest['batch_id']} (sequence {manifest['sequence']})")
+    elif args.command == "fixture-run":
+        events = fixture_events(ROOT, config)
+        path = ROOT / config["storage"]["demo"] / "events_synthetic_pipeline.json"
+        atomic_json(path, events)
+        print(f"SYNTHETIC ONLY: {len(events)} events -> {path}")
+    elif args.command == "run":
+        print(f"Processed {run_pending(batches, output, config)} new batch(es)")
+    elif args.command == "watch":
+        try:
+            watch(batches, output, config, args.interval)
+        except KeyboardInterrupt:
+            print("Watcher stopped")
+    return 0
 
 
 if __name__ == "__main__":

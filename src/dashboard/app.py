@@ -22,7 +22,8 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.common.validation import read_json, validate_events
+from src.common.validation import read_json, validate_events, validate_config
+from src.events.handoff import sha
 from src.dashboard.services.llm_service import (
     DEFAULT_GEMINI_MODEL,
     DEFAULT_GROQ_MODEL,
@@ -33,7 +34,10 @@ from src.dashboard.services.llm_service import (
 )
 
 
-EVENTS_FILE = ROOT / "data" / "events" / "events.json"
+CONFIG = validate_config(ROOT / os.environ.get("EVENT_PROJECT_CONFIG", "configs/project.yaml"))
+EVENTS_FILE = ROOT / CONFIG["storage"]["events"] / "events.json"
+if os.environ.get("EVENT_DASHBOARD_FIXTURE") == "1":
+    EVENTS_FILE = ROOT / CONFIG["storage"]["demo"] / "events_synthetic_pipeline.json"
 AQ = "AIR_QUALITY_ANOMALY"
 FIRE = "FIRE_HOTSPOT_CLUSTER"
 HOME = "Tổng quan & Bản đồ"
@@ -339,15 +343,36 @@ with st.sidebar:
     st.markdown('<div class="ee-brand">◉  ENVIRONMENTAL INTELLIGENCE</div>',
                 unsafe_allow_html=True)
     st.caption("Event Monitoring · Historical Analytics")
+    auto_refresh = st.toggle("Tự cập nhật (15 giây)", value=True, key="auto_refresh")
     st.toggle("🌙 Chế độ tối", key="dark_mode")
 
 palette = apply_theme(st.session_state["dark_mode"])
 dark_mode = st.session_state["dark_mode"]
 
+def current_signature():
+    try:
+        return sha(EVENTS_FILE)
+    except OSError:
+        return None
+
+
+# Fragment periodically checks the committed Event JSON, not the raw API.
+# Rerun the full page only when content changes (or the first file arrives).
+st.session_state["event_file_signature"] = current_signature()
+
+@st.fragment(run_every=15 if auto_refresh else None)
+def poll_event_file():
+    if current_signature() != st.session_state.get("event_file_signature"):
+        st.rerun(scope="app")
+
+poll_event_file()
+if os.environ.get("EVENT_DASHBOARD_FIXTURE") == "1":
+    st.warning("SYNTHETIC TEST ONLY — dữ liệu giả lập, không phải quan trắc thật.")
+
 try:
     all_events = load_events()
 except Exception as exc:
-    st.error(f"Không thể tải Event Contract: {exc}")
+    st.warning(f"Đang chờ Event JSON hợp lệ: {exc}")
     st.code(str(EVENTS_FILE))
     st.stop()
 
@@ -364,7 +389,8 @@ with st.sidebar:
     severities = sorted({e["severity"] for e in all_events})
     selected_severities = st.multiselect("Mức độ", options=severities, default=severities)
 
-    if all_events:
+    all_dates = st.checkbox("Hiển thị toàn bộ ngày (tự nhận ngày mới)", value=True, key="all_event_dates")
+    if all_events and not all_dates:
         minimum_date = min(parse_utc(e["start_time_utc"]).date() for e in all_events)
         maximum_date = max(parse_utc(e["end_time_utc"]).date() for e in all_events)
         start_date = st.date_input("Từ ngày · UTC", value=minimum_date,
@@ -384,7 +410,7 @@ with st.sidebar:
         st.write("**Số event trong file:**", len(all_events))
         written = datetime.fromtimestamp(EVENTS_FILE.stat().st_mtime, tz=timezone.utc)
         st.caption(f"File được sửa lúc {written:%d/%m/%Y %H:%M} UTC (không phải độ mới nguồn).")
-        st.caption("Freshness nguồn, trạm thiếu dữ liệu và trạng thái Spark: chưa tích hợp metadata.")
+        st.caption("Tự cập nhật khi nội dung Event JSON thay đổi. Thời điểm file không phải độ mới nguồn.")
 
 filtered = filter_events(
     all_events, selected_types, selected_regions, selected_severities,
