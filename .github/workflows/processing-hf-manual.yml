@@ -141,7 +141,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python scripts/processing_hf_publish_gate.py --package data/processing_package
+          python -m scripts.processing_hf_publish_gate --package data/processing_package
       - name: Publish new immutable run to HF (approved only)
         if: ${{ inputs.publish == true }}
         shell: bash
