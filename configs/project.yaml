@@ -73,3 +73,8 @@ algorithms:
     accepted_confidence: [n, h]
     historical_preference: VIIRS_NOAA20_SP
     severity: undetermined
+
+# Member 3 local runtime guards (not scientific thresholds).
+event_runtime:
+  max_rows_per_table: 100000
+  max_fire_candidates: 5000

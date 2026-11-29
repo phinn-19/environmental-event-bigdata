@@ -2,7 +2,9 @@
 
 **Đề tài:** Xây dựng hệ thống thu thập, tích hợp và phân tích sự kiện môi trường từ dữ liệu quan trắc, khí tượng và viễn thám tại Việt Nam.
 
-**Trạng thái:** FOUNDATION ONLY / **đề xuất chờ nhóm 3 người duyệt**. Chưa có ETL thực tế, Spark processing, event detection và dashboard. Ba nguồn đã được kiểm thử truy xuất ngoài repo này; một số sample tồn tại trên máy người tạo, không có nghĩa ở repo công khai.
+**Trạng thái bản bàn giao người 3:** có các module ingestion/processing/event/dashboard và lớp tự động hóa Event theo snapshot. Chưa kiểm chứng end-to-end dữ liệu thật hoặc tích hợp lịch chạy raw-to-silver. Các contract v1/v1.1 vẫn cần nhóm duyệt.
+
+**Chạy Event Detection tự động:** xem [hướng dẫn người 3](docs/MEMBER3_AUTOMATION.md). Lệnh `python -m src.events.cli watch` nhận snapshot đã công bố từ người 2; `python -m src.processing.cli run-curated --batch-id ... --sequence ...` tạo snapshot từ Silver hoàn chỉnh. Không dùng `main.py run` cho luồng này.
 
 ## Quick start — Windows PowerShell (Python 3.12.x)
 
@@ -42,8 +44,8 @@ py -3.12 -m venv .venv
 - `contracts/*.md`: Project / Data / Acquisition contracts v1 + **Contract Decisions v1.1** (proposed for team approval).
 - `contracts/schemas/`: machine-readable JSON schemas cho dữ liệu mẫu/events và manifest.
 - `fixtures/silver/`, `fixtures/curated/`, `fixtures/events/`, `fixtures/scenarios/`: **SYNTHETIC TEST ONLY**. Đây là JSON fixtures, không phải đầu ra Parquet thật.
-- `src/`: interface CLI placeholder; các lệnh module chưa triển khai trả mã lỗi `3` và nói rõ.
-- `tests/`: config + fixture contract smoke tests, including v1.1 scenario examples; **not** production algorithm tests. Chạy không cần Spark hay API keys.
+- `src/`: các module ingestion, processing, event detection, dashboard; CLI root `main.py run` vẫn chưa tích hợp toàn bộ.
+- `tests/`: config/fixture, ingestion, processing, detector, LLM và automation tests. Một số test cần PySpark; test automation thuần Python dùng pytest, không cần API keys.
 - `data/`: máy local, không commit.
 - `scripts/`: giữ nguyên script kiểm chứng API trước đây. Sau này có thể chuyển sang `experiments/` qua PR.
 
