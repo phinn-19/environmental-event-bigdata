@@ -1,0 +1,179 @@
+name: Processing - Scheduled Bounded HF Raw to Curated
+
+# Disabled by default when PROCESSING_HF_SCHEDULE_ENABLED is unset or not 'true'.
+# Reuses processing-hf-manual.yml (six Spark jobs, QC gate, immutable HF upload,
+# and SHA-256 readback) without duplicating Spark job definitions.
+on:
+  pull_request:
+    branches: [develop]
+    paths:
+      - '.github/workflows/processing-hf-scheduled.yml'
+      - '.github/workflows/processing-hf-manual.yml'
+      - 'scripts/processing_hf_plan.py'
+      - 'tests/test_processing_hf_scheduler.py'
+  schedule:
+    # Daily 04:47 UTC (2 hours after ingestion-live-daily-dispatcher at 02:47 UTC).
+    - cron: '47 4 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'preview = Spark dry-run only; publish = requires all HF publish guards'
+        type: choice
+        options: [preview, publish]
+        default: preview
+        required: true
+      era5_region:
+        description: 'Single ERA5 region (never mix HANOI and VN_BBOX)'
+        type: choice
+        options: [HANOI, VN_BBOX]
+        default: HANOI
+        required: true
+      min_day:
+        description: 'Minimum UTC day boundary (prevents mixing 2024 historical into 2026 rolling)'
+        type: string
+        default: '2026-01-01'
+        required: true
+      selection_policy:
+        description: 'Target-day selection order'
+        type: choice
+        options: [forward_only, oldest_ready, newest_ready]
+        default: forward_only
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: processing-hf-manual-single-publisher
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Python 3.11
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Install PyYAML for workflow checks
+        run: python -m pip install 'PyYAML>=6,<7'
+      - name: Verify planner, publish gate, and scheduler tests (offline)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m py_compile scripts/processing_hf_plan.py scripts/processing_hf_publish_gate.py scripts/processing_hf_select_batch.py scripts/processing_hf_package.py
+          python -m unittest discover -s tests -p 'test_processing_hf_*.py' -v
+
+  plan:
+    needs: checks
+    if: >-
+      ${{ github.repository == 'phinn-19/environmental-event-bigdata' &&
+          (github.event_name == 'workflow_dispatch' ||
+           (github.event_name == 'schedule' &&
+            vars.PROCESSING_HF_SCHEDULE_ENABLED == 'true')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      should_run: ${{ steps.plan.outputs.should_run }}
+      overall_status: ${{ steps.plan.outputs.overall_status }}
+      overall_reason: ${{ steps.plan.outputs.overall_reason }}
+      aq_day: ${{ steps.plan.outputs.aq_day }}
+      firms_day: ${{ steps.plan.outputs.firms_day }}
+      era5_day: ${{ steps.plan.outputs.era5_day }}
+      era5_region: ${{ steps.plan.outputs.era5_region }}
+      input_digest: ${{ steps.plan.outputs.input_digest }}
+      publish_authorized: ${{ steps.runtime.outputs.publish_authorized }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Python 3.11
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Install Hugging Face Hub (read-only planning)
+        run: python -m pip install 'huggingface_hub>=2.3,<3'
+      - name: Resolve schedule vs workflow_dispatch runtime guards
+        id: runtime
+        shell: bash
+        env:
+          SCHED_EVENT_NAME: ${{ github.event_name }}
+          SCHED_INPUT_MODE: ${{ inputs.mode }}
+          SCHED_INPUT_ERA5_REGION: ${{ inputs.era5_region }}
+          SCHED_INPUT_MIN_DAY: ${{ inputs.min_day }}
+          SCHED_INPUT_SELECTION_POLICY: ${{ inputs.selection_policy }}
+          SCHED_VAR_SCHEDULE_ENABLED: ${{ vars.PROCESSING_HF_SCHEDULE_ENABLED }}
+          SCHED_VAR_SCHEDULE_PUBLISH_ENABLED: ${{ vars.PROCESSING_HF_SCHEDULE_PUBLISH_ENABLED }}
+          SCHED_VAR_PUBLISH_ENABLED: ${{ vars.PROCESSING_HF_PUBLISH_ENABLED }}
+          SCHED_VAR_ERA5_REGION: ${{ vars.PROCESSING_HF_ERA5_REGION }}
+          SCHED_VAR_MIN_DAY: ${{ vars.PROCESSING_HF_MIN_DAY }}
+          SCHED_HAS_WRITE_TOKEN: ${{ secrets.HF_WRITE_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          python -m scripts.processing_hf_plan --resolve-workflow-env --github-output "$GITHUB_OUTPUT"
+      - name: Plan bounded target day (manifest-first read-only)
+        id: plan
+        if: ${{ steps.runtime.outputs.allowed == 'true' }}
+        shell: bash
+        env:
+          HF_READ_TOKEN: ${{ secrets.HF_READ_TOKEN }}
+          ERA5_REGION: ${{ steps.runtime.outputs.era5_region }}
+          MIN_DAY: ${{ steps.runtime.outputs.min_day }}
+          SELECTION_POLICY: ${{ steps.runtime.outputs.selection_policy }}
+        run: |
+          set -euo pipefail
+          test -n "$HF_READ_TOKEN" || { echo 'STOP: missing HF_READ_TOKEN'; exit 2; }
+          mkdir -p data/processing_plan
+          attempt=1
+          max_attempts=2
+          while true; do
+            if python -m scripts.processing_hf_plan --remote \
+              --era5-region "$ERA5_REGION" \
+              --min-day "$MIN_DAY" \
+              --selection-policy "$SELECTION_POLICY" \
+              --max-days 1 \
+              --max-raw-mib 256 \
+              --plan-json data/processing_plan/plan.json \
+              --decisions-csv data/processing_plan/decisions.csv \
+              --github-output "$GITHUB_OUTPUT"; then
+              break
+            fi
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              echo "STOP: remote planning failed after $attempt attempts"
+              exit 2
+            fi
+            attempt=$((attempt + 1))
+            echo "Transient planning retry ($attempt/$max_attempts)..."
+            sleep 5
+          done
+      - name: Upload planning audit artifact
+        if: always() && steps.runtime.outputs.allowed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: processing-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: data/processing_plan/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  execute:
+    needs: plan
+    if: >-
+      ${{ needs.plan.outputs.should_run == 'true' &&
+          needs.plan.outputs.aq_day != '' &&
+          needs.plan.outputs.firms_day != '' &&
+          needs.plan.outputs.era5_day != '' }}
+    uses: ./.github/workflows/processing-hf-manual.yml
+    with:
+      aq_day: ${{ needs.plan.outputs.aq_day }}
+      firms_day: ${{ needs.plan.outputs.firms_day }}
+      era5_day: ${{ needs.plan.outputs.era5_day }}
+      era5_region: ${{ needs.plan.outputs.era5_region }}
+      publish: ${{ needs.plan.outputs.publish_authorized == 'true' }}
+      download_mode: scoped
+    secrets: inherit

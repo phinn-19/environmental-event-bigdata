@@ -71,6 +71,7 @@ class LivePilotWorkflowTests(unittest.TestCase):
     def test_limited_restore_and_private(self):
         step = next(s for s in self.steps if s.get('name', '').startswith('Restore previously'))
         self.assertIn('HF_READ_TOKEN', step['env']['HF_TOKEN'])
+        self.assertIn('--scope-source openaq --scope-day 2024-11-05', step['run'])
         self.assertIn('--approve-download --max-bytes 8388608', step['run'])
         self.assertIn('CourseworkBigData/env-event-lake', step['run'])
 

@@ -154,4 +154,29 @@ For ingesting validated daily HF Processing packages (`scripts/processing_hf_pac
 ```
 
 - **Key adapter rules:** Active rolling view (`events.json`) vs immutable `history/<batch_id>/events.json` archive; non-contiguous day gaps and out-of-window late arrivals fail closed; conflicting same-day digests fail closed unless `--allow-revision --revision-reason "..."` is explicitly passed; interrupted publishes recover via `python -m src.events.hf_adapter reconcile`; `max_rows_per_table` (`100000`) and `max_fire_candidates` (`5000`) are enforced before publishing.
-- **Known UI Debt (tracked separately, untouched here):** `src/dashboard/app.py` currently uses `use_container_width=True` (deprecated in newer Streamlit versions in favor of `width="stretch"`).
+- **UI Deprecation Cleanup:** All `use_container_width=True` calls in `src/dashboard/app.py` were replaced with `width="stretch"`.
+
+---
+
+## 7. One-Command Operational Startup & Shutdown (`scripts/launch_system.ps1`)
+
+For day-to-day operational use (switching between Recent `2026` rolling data and Historical `2024` data directly in the UI without restarting Streamlit):
+
+```powershell
+# Offline startup (opens saved datasets immediately, zero network required)
+.\scripts\launch_system.ps1
+
+# Unified startup with opt-in read-only Cloud Sync watcher (one command for both)
+.\scripts\launch_system.ps1 -Sync
+
+# Preflight validation or live process + freshness status
+.\scripts\launch_system.ps1 -ValidateOnly
+.\scripts\launch_system.ps1 -Action Status
+
+# Graceful shutdown (Ctrl+C in foreground terminal, or Stop from another terminal)
+.\scripts\launch_system.ps1 -Action Stop
+```
+
+- **Engine requirements (honest distinction):** Local Windows `.venv` execution of `cloud_sync` (`-Engine pyarrow` / `auto`) uses `pyarrow` for Parquet I/O plus identical pure-Python Event Detection (`no Docker required` for reading verified HF Curated packages). Full Spark Raw-to-Curated processing (`run_e2e_local.ps1`) or Linux byte-for-byte PySpark verification (`-Engine spark`) **still requires Docker Desktop** (`environmental-bigdata-processing:baseline-3b20d5c`).
+- **Fresh Clone Bootstrap:** A fresh clone contains no `data/` files or secrets. Either run `.\scripts\launch_system.ps1 -Sync` with read-only Hugging Face auth to sync published Curated packages into `data/operational_recent_2026/` and `data/operational_historical_2024/`, or run `scripts/run_e2e_local.ps1` on authorized Raw inputs.
+- **Safety Guarantees:** Binds `127.0.0.1` only by default, never installs Windows services or scheduled tasks, never calls LLM APIs automatically, never writes to HF or dispatches GitHub Actions, prevents duplicate Cloud Sync writers in the same `-RuntimeDir`, and terminates only PIDs spawned by the launcher (verified by PID + process start time).

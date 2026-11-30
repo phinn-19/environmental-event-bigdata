@@ -1,13 +1,14 @@
 name: Processing - Bounded HF Raw to Curated (manual)
 
-# Manual acceptance only. No cron, provider API or Ingestion modifications.
+# Manual acceptance & reusable processing execution workflow. No cron or provider API calls.
 on:
   pull_request:
     branches: [develop]
     paths:
       - '.github/workflows/processing-hf-manual.yml'
+      - '.github/workflows/processing-hf-scheduled.yml'
       - 'scripts/processing_hf_*.py'
-      - 'tests/test_processing_hf_bounded.py'
+      - 'tests/test_processing_hf_*.py'
       - 'src/processing/firms.py'
   workflow_dispatch:
     inputs:
@@ -34,6 +35,39 @@ on:
         type: boolean
         default: false
         required: true
+  workflow_call:
+    inputs:
+      aq_day:
+        description: 'UTC AQ target day (with up to 30 days history)'
+        type: string
+        required: true
+      firms_day:
+        description: 'UTC FIRMS target day'
+        type: string
+        required: true
+      era5_day:
+        description: 'UTC ERA5 target day'
+        type: string
+        required: true
+      era5_region:
+        description: 'Process exactly one ERA5 region; never mix HANOI/VN_BBOX'
+        type: string
+        required: true
+      publish:
+        description: 'Explicitly authorize new immutable Silver/Curated run on private HF'
+        type: boolean
+        default: false
+        required: false
+      download_mode:
+        description: 'Raw download mode: scoped (manifest-selected batch only) or full'
+        type: string
+        default: scoped
+        required: false
+    secrets:
+      HF_READ_TOKEN:
+        required: true
+      HF_WRITE_TOKEN:
+        required: false
 
 permissions:
   contents: read
@@ -59,12 +93,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python -m py_compile scripts/processing_hf_select_batch.py scripts/processing_hf_scope_outputs.py scripts/processing_hf_package.py
+          python -m py_compile scripts/processing_hf_select_batch.py scripts/processing_hf_scope_outputs.py scripts/processing_hf_package.py scripts/processing_hf_publish_gate.py scripts/processing_hf_plan.py
           python -m unittest discover -s tests -p 'test_processing_hf_bounded.py' -v
 
   process:
     needs: checks
-    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'phinn-19/environmental-event-bigdata' }}
+    if: >-
+      ${{ github.repository == 'phinn-19/environmental-event-bigdata' &&
+          github.event_name != 'pull_request' &&
+          inputs.aq_day != '' &&
+          inputs.firms_day != '' &&
+          inputs.era5_day != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -87,10 +126,40 @@ jobs:
         shell: bash
         env:
           HF_TOKEN: ${{ secrets.HF_READ_TOKEN }}
+          HF_READ_TOKEN: ${{ secrets.HF_READ_TOKEN }}
+          AQ_DAY: ${{ inputs.aq_day }}
+          FIRMS_DAY: ${{ inputs.firms_day }}
+          ERA5_DAY: ${{ inputs.era5_day }}
+          ERA5_REGION: ${{ inputs.era5_region }}
+          DOWNLOAD_MODE: ${{ inputs.download_mode || 'full' }}
         run: |
           set -euo pipefail
           test -n "$HF_TOKEN" || { echo 'STOP: missing HF_READ_TOKEN'; exit 2; }
-          hf buckets sync hf://buckets/CourseworkBigData/env-event-lake/lake/v1/data/raw data/hf_snapshot/data/raw
+          attempt=1
+          max_attempts=2
+          while true; do
+            if [ "$DOWNLOAD_MODE" = "scoped" ]; then
+              rm -rf data/hf_snapshot
+              if python -m scripts.processing_hf_plan --sync-batch-only \
+                --aq-date "$AQ_DAY" --firms-date "$FIRMS_DAY" --era5-date "$ERA5_DAY" \
+                --era5-region "$ERA5_REGION" \
+                --download-selected-to data/hf_snapshot/data/raw \
+                --max-raw-mib 256; then
+                break
+              fi
+            else
+              if hf buckets sync hf://buckets/CourseworkBigData/env-event-lake/lake/v1/data/raw data/hf_snapshot/data/raw; then
+                break
+              fi
+            fi
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              echo "STOP: Raw download failed after $attempt attempts"
+              exit 2
+            fi
+            attempt=$((attempt + 1))
+            echo "Transient Raw download retry ($attempt/$max_attempts)..."
+            sleep 5
+          done
           python - <<'PY'
           from pathlib import Path
           total = sum(p.stat().st_size for p in Path('data/hf_snapshot/data/raw').rglob('*') if p.is_file())
@@ -141,7 +210,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python scripts/processing_hf_publish_gate.py --package data/processing_package
+          python -m scripts.processing_hf_publish_gate --package data/processing_package
       - name: Publish new immutable run to HF (approved only)
         if: ${{ inputs.publish == true }}
         shell: bash

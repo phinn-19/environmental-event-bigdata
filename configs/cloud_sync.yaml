@@ -1,0 +1,51 @@
+# Config-driven Cloud Sync Service routing (cloud_sync_config_v1)
+# Strictly separates historical 2024 (VN_BBOX) and recent 2026 (HANOI) namespaces.
+# Never mixes distinct timelines or ERA5 regions inside one rolling window.
+schema_version: cloud_sync_config_v1
+remote:
+  bucket: CourseworkBigData/env-event-lake
+  prefix: processing/automated/manual
+  timeout_seconds: 30.0
+  max_retries: 2
+  retry_backoff_seconds: 2.0
+limits:
+  max_packages_per_cycle: 2
+  max_files_per_package: 500
+  max_bytes_per_package: 268435456      # 256 MiB
+  max_total_bytes_per_cycle: 268435456  # 256 MiB
+  max_metadata_file_bytes: 2097152      # 2 MiB
+watch:
+  interval_seconds: 60.0
+namespaces:
+  - name: historical_2024
+    description: Historical VN_BBOX operational snapshot (2024 timeline, isolated from 2026)
+    enabled: true
+    era5_region: VN_BBOX
+    min_day_utc: "2024-01-01"
+    max_day_utc: "2024-12-31"
+    window_days: 1
+    min_window_days: 1
+    batch_prefix: hf-rolling
+    project_config: data/operational_historical_2024/config/project.yaml
+    staging_dir: data/operational_historical_2024/cloud_sync/staging
+    verified_dir: data/operational_historical_2024/cloud_sync/verified
+    adapter_state_dir: data/operational_historical_2024/adapter_state
+    batches_dir: data/operational_historical_2024/curated_batches
+    events_dir: data/operational_historical_2024/events
+    sync_state_dir: data/operational_historical_2024/cloud_sync/state
+  - name: recent_2026
+    description: Recent 2026 HANOI bounded 2-day rolling operational namespace
+    enabled: true
+    era5_region: HANOI
+    min_day_utc: "2026-01-01"
+    max_day_utc: "2026-12-31"
+    window_days: 2
+    min_window_days: 1
+    batch_prefix: hf-rolling
+    project_config: data/operational_recent_2026/config/project.yaml
+    staging_dir: data/operational_recent_2026/cloud_sync/staging
+    verified_dir: data/operational_recent_2026/cloud_sync/verified
+    adapter_state_dir: data/operational_recent_2026/adapter_state
+    batches_dir: data/operational_recent_2026/curated_batches
+    events_dir: data/operational_recent_2026/events
+    sync_state_dir: data/operational_recent_2026/cloud_sync/state
