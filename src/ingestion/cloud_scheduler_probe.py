@@ -12,6 +12,7 @@ import re
 import sys
 import tempfile
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Callable
 
@@ -43,29 +44,56 @@ def _raw_rel_ok(path: str) -> bool:
 
 def inventory(bucket: str, prefix: str, *, token: str,
               get_info: Callable, list_tree: Callable,
-              download: Callable) -> CloudInventory:
+              download: Callable,
+              scope_source: str | None = None,
+              scope_day: str | None = None) -> CloudInventory:
     """Cross-check remote manifest metadata against listed Raw keys and sizes.
 
     Network I/O is read-only. Content SHA-256 of large Raw objects is NOT
     checked. Existing Sprint 09 publisher remains responsible for full readback.
+    Unscoped calls validate the entire prefix (global integrity); scoped calls
+    bound listing and manifest validation to one source and UTC day/month while
+    remaining fail-closed on any orphan Raw file inside that scope.
     """
     if not re.fullmatch(r"[^/\s]+/[^/\s]+", bucket) or not _prefix_ok(prefix):
         raise ValueError("invalid bucket/prefix")
     if not token or not token.strip():
         raise ValueError("explicit HF token required")
+    if (scope_source is None) != (scope_day is None):
+        raise ValueError("scope source and day must be provided together")
+    if scope_source is not None and scope_source not in ("openaq", "firms", "era5"):
+        raise ValueError("invalid scope source")
+    selected_day = None
+    if scope_day is not None:
+        try:
+            selected_day = date.fromisoformat(scope_day)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("invalid scope day") from exc
+        if selected_day.isoformat() != scope_day:
+            raise ValueError("invalid scope day")
     info = get_info(bucket, token=token)
     if info.private is not True:
         raise ValueError("bucket is not private")
     raw_prefix = prefix.rstrip("/") + "/data/raw/"
+    cloud_source = "nasa_firms" if scope_source == "firms" else scope_source
+    listing_prefix = raw_prefix if cloud_source is None else raw_prefix + cloud_source + "/"
+    day_path = None
+    if selected_day is not None:
+        if scope_source == "firms":
+            day_path = f"/year={selected_day:%Y}/month={selected_day:%m}/"
+        else:
+            day_path = f"/year={selected_day:%Y}/month={selected_day:%m}/day={selected_day:%d}/"
     objects: dict[str, object] = {}
-    for node in list_tree(bucket, prefix=raw_prefix, recursive=True, token=token):
+    for node in list_tree(bucket, prefix=listing_prefix, recursive=True, token=token):
         if getattr(node, "type", None) != "file":
             continue
         key = getattr(node, "path", "")
         size = getattr(node, "size", None)
-        if (not isinstance(key, str) or not key.startswith(raw_prefix)
+        if (not isinstance(key, str) or not key.startswith(listing_prefix)
                 or not isinstance(size, int) or isinstance(size, bool) or size < 0):
             raise ValueError("unexpected cloud object metadata")
+        if day_path is not None and day_path not in key:
+            continue
         if key in objects:
             raise ValueError("duplicate remote keys")
         objects[key] = node
@@ -122,6 +150,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bucket", default=DEFAULT_BUCKET)
     parser.add_argument("--prefix", default=DEFAULT_PREFIX)
+    parser.add_argument("--scope-source", choices=("openaq", "firms", "era5"))
+    parser.add_argument("--scope-day", help="UTC date YYYY-MM-DD")
     args = parser.parse_args(argv)
     token = os.environ.get("HF_TOKEN", "")
     if not token:
@@ -131,7 +161,9 @@ def main(argv: list[str] | None = None) -> int:
         from huggingface_hub import bucket_info, list_bucket_tree, download_bucket_files
         result = inventory(args.bucket, args.prefix, token=token,
                            get_info=bucket_info, list_tree=list_bucket_tree,
-                           download=download_bucket_files)
+                           download=download_bucket_files,
+                           scope_source=args.scope_source,
+                           scope_day=args.scope_day)
     except Exception as exc:
         # Avoid printing tokens, full URLs, provider exception payloads or paths.
         print(f"CLOUD INVENTORY: STOP ({type(exc).__name__})", file=sys.stderr)

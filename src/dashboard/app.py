@@ -27,17 +27,25 @@ from src.events.handoff import sha
 from src.dashboard.services.llm_service import (
     DEFAULT_GEMINI_MODEL,
     DEFAULT_GROQ_MODEL,
+    LLMIncompleteResponseError,
     LLMServiceError,
     build_prompt,
     event_fingerprint,
     explain_event,
+    resolve_gemini_credentials,
+    resolve_groq_api_key,
+)
+from src.dashboard.services.operational_status import (
+    DatasetOption,
+    inspect_dataset_events_state,
+    load_cloud_sync_status,
+    load_freshness_summary,
+    resolve_dashboard_datasets,
 )
 
 
-CONFIG = validate_config(ROOT / os.environ.get("EVENT_PROJECT_CONFIG", "configs/project.yaml"))
-EVENTS_FILE = ROOT / CONFIG["storage"]["events"] / "events.json"
-if os.environ.get("EVENT_DASHBOARD_FIXTURE") == "1":
-    EVENTS_FILE = ROOT / CONFIG["storage"]["demo"] / "events_synthetic_pipeline.json"
+DATASETS, DEFAULT_DATASET_KEY, UNIFIED_MODE = resolve_dashboard_datasets(ROOT)
+DATASETS_BY_KEY = {d.key: d for d in DATASETS}
 AQ = "AIR_QUALITY_ANOMALY"
 FIRE = "FIRE_HOTSPOT_CLUSTER"
 HOME = "Tổng quan & Bản đồ"
@@ -82,12 +90,12 @@ def brief_metric(event: dict) -> str:
     return f"{metrics['hotspot_count']} hotspot · FRP max {fmt(metrics['max_frp_mw'], 'MW')}"
 
 
-def load_events() -> list[dict]:
-    if not EVENTS_FILE.is_file():
+def load_events(events_file: Path) -> list[dict]:
+    if not events_file.is_file():
         raise FileNotFoundError(
-            f"Chưa tìm thấy {EVENTS_FILE}. Hãy chạy bước ghép AQ + FIRMS trước."
+            f"Chưa tìm thấy {events_file}. Hãy chạy bước ghép AQ + FIRMS hoặc khởi chạy Cloud Sync trước."
         )
-    events = read_json(EVENTS_FILE)
+    events = read_json(events_file)
     validate_events(events)
     return events
 
@@ -278,7 +286,7 @@ def show_map(events, dark: bool, height=470, detail=False):
                       "fontSize": "12px", "padding": "10px", "borderRadius": "8px"},
         },
     )
-    st.pydeck_chart(deck, height=height, use_container_width=True)
+    st.pydeck_chart(deck, height=height, width="stretch")
     st.markdown(
         '<div class="ee-legend">'
         '<span><i class="ee-dot" style="background:#20B7C6"></i>OpenAQ · CLKK</span>'
@@ -304,14 +312,14 @@ def show_event_card(event, i):
     """, unsafe_allow_html=True)
     st.button("Xem chi tiết ↗", key=f"card_{i}_{event['event_id']}",
               on_click=open_event, args=(event["event_id"],),
-              use_container_width=True)
+              width="stretch")
 
 
 def show_evidence(event):
     ids = event["evidence_ids"]
     if ids:
         st.dataframe(pd.DataFrame({"Evidence ID": ids}),
-                     hide_index=True, use_container_width=True)
+                     hide_index=True, width="stretch")
     else:
         st.info("Sự kiện chưa có evidence IDs.")
     st.caption("Event JSON chứa mã bằng chứng. Muốn xem quan trắc gốc, thời điểm và ngưỡng từng mẫu cần nối bảng curated/evidence lookup.")
@@ -338,26 +346,75 @@ if "page" not in st.session_state:
     st.session_state["page"] = HOME
 if "dark_mode" not in st.session_state:
     st.session_state["dark_mode"] = False
+if "dataset_mode" not in st.session_state or st.session_state["dataset_mode"] not in DATASETS_BY_KEY:
+    st.session_state["dataset_mode"] = DEFAULT_DATASET_KEY
 
 with st.sidebar:
     st.markdown('<div class="ee-brand">◉  ENVIRONMENTAL INTELLIGENCE</div>',
                 unsafe_allow_html=True)
-    st.caption("Event Monitoring · Historical Analytics")
+    st.caption("Event Monitoring · Operational Analytics")
+    if UNIFIED_MODE and len(DATASETS) > 1:
+        selected_dataset_key = st.radio(
+            "Chế độ dữ liệu",
+            options=[d.key for d in DATASETS],
+            format_func=lambda k: DATASETS_BY_KEY[k].mode_label,
+            key="dataset_mode",
+        )
+        st.caption(DATASETS_BY_KEY[selected_dataset_key].short_label)
+    else:
+        selected_dataset_key = DEFAULT_DATASET_KEY
     auto_refresh = st.toggle("Tự cập nhật (15 giây)", value=True, key="auto_refresh")
     st.toggle("🌙 Chế độ tối", key="dark_mode")
+
+ACTIVE_DATASET: DatasetOption = DATASETS_BY_KEY[selected_dataset_key]
+CONFIG_PATH = ACTIVE_DATASET.project_config
+EVENTS_FILE = ACTIVE_DATASET.events_file
+
+# Reset/reconcile filters and event selection cleanly whenever the user switches dataset
+if st.session_state.get("_active_dataset_key") != ACTIVE_DATASET.key:
+    prev_ds = st.session_state.get("_active_dataset_key")
+    st.session_state["_active_dataset_key"] = ACTIVE_DATASET.key
+    if prev_ds is not None:
+        for stale_key in (
+            "filter_types",
+            "filter_regions",
+            "filter_severities",
+            "filter_start_date",
+            "filter_end_date",
+            "event_id",
+            "event_picker",
+        ):
+            st.session_state.pop(stale_key, None)
+        st.session_state["all_event_dates"] = True
+        st.session_state["replay_enabled"] = False
+        st.session_state["page"] = HOME
 
 palette = apply_theme(st.session_state["dark_mode"])
 dark_mode = st.session_state["dark_mode"]
 
-def current_signature():
+
+def _safe_sha(path: Path | None) -> str | None:
+    if path is None:
+        return None
     try:
-        return sha(EVENTS_FILE)
+        return sha(path)
     except OSError:
         return None
 
 
-# Fragment periodically checks the committed Event JSON, not the raw API.
-# Rerun the full page only when content changes (or the first file arrives).
+def current_signature():
+    sync_state_file = (ACTIVE_DATASET.sync_state_dir / "sync_state.json") if ACTIVE_DATASET.sync_state_dir else None
+    heartbeat_file = (ACTIVE_DATASET.sync_state_dir / "heartbeat.json") if ACTIVE_DATASET.sync_state_dir else None
+    return (
+        ACTIVE_DATASET.key,
+        _safe_sha(EVENTS_FILE),
+        _safe_sha(sync_state_file),
+        _safe_sha(heartbeat_file),
+    )
+
+
+# Fragment periodically checks the committed Event JSON and sync state, not raw provider APIs.
+# Continues working even when Cloud Sync is stopped or temporarily disconnected.
 st.session_state["event_file_signature"] = current_signature()
 
 @st.fragment(run_every=15 if auto_refresh else None)
@@ -366,15 +423,31 @@ def poll_event_file():
         st.rerun(scope="app")
 
 poll_event_file()
-if os.environ.get("EVENT_DASHBOARD_FIXTURE") == "1":
+if ACTIVE_DATASET.is_fixture:
     st.warning("SYNTHETIC TEST ONLY — dữ liệu giả lập, không phải quan trắc thật.")
 
-try:
-    all_events = load_events()
-except Exception as exc:
-    st.warning(f"Đang chờ Event JSON hợp lệ: {exc}")
+SYNC_STATUS = load_cloud_sync_status(ACTIVE_DATASET)
+DATASET_STATE = inspect_dataset_events_state(ACTIVE_DATASET)
+ACTIVE_EVENTS_SHA = DATASET_STATE["events_sha256"]
+
+if DATASET_STATE["state"] in ("MISSING", "INVALID"):
+    st.warning(f"Đang chờ Event JSON hợp lệ: {DATASET_STATE['error']}")
+    st.caption(f"Chế độ: {ACTIVE_DATASET.mode_label} · Config đang dùng: {CONFIG_PATH}")
     st.code(str(EVENTS_FILE))
+    st.info(
+        "Các lượt benchmark/E2E hoặc namespace vận hành lưu Event JSON theo thư mục riêng. "
+        "Hãy dùng `scripts/launch_system.ps1 -Sync` (hoặc `scripts/launch_dashboard.ps1 -ListAvailableRuns` / `-ConfigPath <run>/configs/project.dashboard.yaml`, "
+        "hoặc đặt biến môi trường `EVENT_PROJECT_CONFIG`). Dashboard không tự chuyển sang dữ liệu synthetic."
+    )
+    with st.expander("📡 Trạng thái Cloud Sync hiện tại", expanded=True):
+        st.write("**Trạng thái:**", SYNC_STATUS["state_label"])
+        st.write("**Namespace:**", SYNC_STATUS["active_namespace"])
+        if SYNC_STATUS["last_error_redacted"]:
+            st.error(f"Lỗi gần nhất (đã che thông tin nhạy cảm): {SYNC_STATUS['last_error_redacted']}")
     st.stop()
+
+all_events = DATASET_STATE["events"]
+FRESHNESS = load_freshness_summary(ACTIVE_DATASET, all_events)
 
 with st.sidebar:
     st.radio("Điều hướng", [HOME, DETAIL], key="page")
@@ -383,20 +456,23 @@ with st.sidebar:
     selected_types = st.multiselect(
         "Lớp sự kiện", options=[AQ, FIRE], default=[AQ, FIRE],
         format_func=lambda kind: LABELS[kind],
+        key="filter_types",
     )
     regions = sorted({e["region_id"] for e in all_events})
-    selected_regions = st.multiselect("Khu vực", options=regions, default=regions)
+    selected_regions = st.multiselect("Khu vực", options=regions, default=regions, key="filter_regions")
     severities = sorted({e["severity"] for e in all_events})
-    selected_severities = st.multiselect("Mức độ", options=severities, default=severities)
+    selected_severities = st.multiselect("Mức độ", options=severities, default=severities, key="filter_severities")
 
     all_dates = st.checkbox("Hiển thị toàn bộ ngày (tự nhận ngày mới)", value=True, key="all_event_dates")
     if all_events and not all_dates:
         minimum_date = min(parse_utc(e["start_time_utc"]).date() for e in all_events)
         maximum_date = max(parse_utc(e["end_time_utc"]).date() for e in all_events)
         start_date = st.date_input("Từ ngày · UTC", value=minimum_date,
-                                   min_value=minimum_date, max_value=maximum_date)
+                                   min_value=minimum_date, max_value=maximum_date,
+                                   key="filter_start_date")
         end_date = st.date_input("Đến ngày · UTC", value=maximum_date,
-                                 min_value=minimum_date, max_value=maximum_date)
+                                 min_value=minimum_date, max_value=maximum_date,
+                                 key="filter_end_date")
     else:
         start_date = end_date = None
 
@@ -405,12 +481,16 @@ with st.sidebar:
 
     st.caption("MVP chỉ phát hiện PM2.5. Confidence n/h được lọc trước khi tạo cụm FIRMS.")
     st.divider()
-    with st.expander("⚙️ Trạng thái hệ thống", expanded=False):
-        st.write("**Event JSON:**", "Hợp lệ")
+    with st.expander("⚙️ Trạng thái hệ thống & Sync", expanded=False):
+        st.write("**Chế độ:**", ACTIVE_DATASET.mode_label)
+        st.write("**Cloud Sync:**", SYNC_STATUS["state_label"])
+        st.write("**Event JSON:**", "Hợp lệ (rỗng)" if DATASET_STATE["state"] == "VALID_EMPTY" else "Hợp lệ")
         st.write("**Số event trong file:**", len(all_events))
+        if SYNC_STATUS["last_verified_sequence"]:
+            st.write("**Sequence xác minh:**", SYNC_STATUS["last_verified_sequence"])
         written = datetime.fromtimestamp(EVENTS_FILE.stat().st_mtime, tz=timezone.utc)
-        st.caption(f"File được sửa lúc {written:%d/%m/%Y %H:%M} UTC (không phải độ mới nguồn).")
-        st.caption("Tự cập nhật khi nội dung Event JSON thay đổi. Thời điểm file không phải độ mới nguồn.")
+        st.caption(f"File được ghi cục bộ lúc {written:%d/%m/%Y %H:%M} UTC (không phải thời điểm quan trắc nguồn).")
+        st.caption("Tự cập nhật khi Event JSON hoặc trạng thái Sync thay đổi; hoạt động độc lập cả khi Cloud Sync dừng.")
 
 filtered = filter_events(
     all_events, selected_types, selected_regions, selected_severities,
@@ -421,20 +501,106 @@ counts = Counter(e["event_type"] for e in filtered)
 
 # ----------------------------- OVERVIEW -------------------------------- #
 
+def render_freshness_and_sync_panel():
+    """Render provenance-backed data freshness & honest Cloud Sync status (zero provider API calls)."""
+    with st.expander("📡 Độ mới dữ liệu nguồn & Trạng thái Cloud Sync", expanded=True):
+        c_fresh, c_sync = st.columns([1.35, 1], gap="large")
+        with c_fresh:
+            st.markdown("**Độ mới dữ liệu có truy vết (UTC)**")
+            win = FRESHNESS["dashboard_event_window"]
+            win_str = (
+                f"{win['start_day_utc']} → {win['end_day_utc']} UTC"
+                if win["start_day_utc"] else "Chưa có sự kiện"
+            )
+            st.write(
+                f"- **Ngày gói xử lý mới nhất:** `{FRESHNESS['latest_processed_target_day'] or 'Chưa xác minh'}`"
+            )
+            st.write(
+                f"- **Đồng bộ cục bộ gần nhất:** `{FRESHNESS['latest_successful_local_sync_utc'] or FRESHNESS['latest_batch_completed_utc'] or 'Chưa xác minh'}`"
+                " *(thời điểm xử lý cục bộ, không phải thời điểm quan trắc)*"
+            )
+            st.write(f"- **Khung sự kiện Dashboard:** `{win_str}`")
+            if win["is_bounded_rolling_window"]:
+                st.caption(
+                    f"Cửa sổ cuốn giới hạn `{win['window_days']}` ngày (`{', '.join(win['active_window_days'])}`); "
+                    "không phải toàn bộ kho lịch sử 2021–2025."
+                )
+            else:
+                st.caption(
+                    "Snapshot lịch sử đã xác minh cho khoảng ngày hiển thị; không phải kho lưu trữ toàn bộ 2021–2025."
+                )
+
+            src_rows = []
+            src_labels = {
+                "openaq": "OpenAQ (PM2.5)",
+                "nasa_firms": "NASA FIRMS",
+                "era5": f"ERA5 ({FRESHNESS['era5_region']})",
+            }
+            for k, label in src_labels.items():
+                s = FRESHNESS["sources"][k]
+                src_rows.append({
+                    "Nguồn": label,
+                    "Quan trắc non-empty mới nhất (UTC)": s["latest_nonempty_observation_utc"] or "Chưa xác minh",
+                    "Manifest mới nhất (UTC)": s["latest_manifest_utc"] or "Chưa xác minh",
+                    "Ingestion mới nhất (UTC)": s["latest_ingestion_utc"] or "Chưa xác minh",
+                })
+            st.dataframe(pd.DataFrame(src_rows), hide_index=True, width="stretch")
+
+            if FRESHNESS["has_source_audit"]:
+                if FRESHNESS["audit_is_stale"]:
+                    st.warning(
+                        f"Bản kiểm kê nguồn được ghi lúc `{FRESHNESS['audit_timestamp_utc']}` "
+                        f"(~{FRESHNESS['audit_age_hours']} giờ trước — **STALE / CŨ**). Không tự gọi provider API từ Dashboard."
+                    )
+                else:
+                    st.caption(f"Kiểm kê nguồn đọc-chỉ ghi lúc `{FRESHNESS['audit_timestamp_utc']}`.")
+            else:
+                st.caption("Chưa có snapshot kiểm kê độ mới từng nguồn (hiển thị Chưa xác minh; Dashboard không gọi API ngoài).")
+            st.caption(FRESHNESS["era5_coverage_note"])
+            st.caption(FRESHNESS["utc_lag_note"])
+
+        with c_sync:
+            st.markdown("**Trạng thái Cloud Sync Service**")
+            st.write("**Trạng thái tiến trình:**", SYNC_STATUS["state_label"])
+            st.write(
+                "**Heartbeat / Tiến trình:**",
+                f"PID `{SYNC_STATUS['pid']}` · `{SYNC_STATUS['heartbeat_utc']}`"
+                if SYNC_STATUS["is_live_process"]
+                else (
+                    f"Không chạy (heartbeat gần nhất: `{SYNC_STATUS['heartbeat_utc']}`)"
+                    if SYNC_STATUS["heartbeat_utc"]
+                    else "Không chạy (chưa có heartbeat trực tiếp)"
+                ),
+            )
+            st.write("**Namespace / Cửa sổ:**", f"`{SYNC_STATUS['active_namespace']}` · `{', '.join(SYNC_STATUS['active_window_days']) or 'Chưa có'}`")
+            st.write("**Sequence xác minh gần nhất:**", f"`{SYNC_STATUS['last_verified_sequence']}`" if SYNC_STATUS["last_verified_sequence"] is not None else "Chưa xác minh")
+            st.write("**Gói remote phát hiện gần nhất:**", f"`{SYNC_STATUS['last_discovered_package'] or 'Chưa xác minh'}`")
+            st.write("**Lần đồng bộ thành công gần nhất:**", f"`{SYNC_STATUS['last_successful_sync_utc'] or 'Chưa có'}`")
+            if SYNC_STATUS["packages_in_active_window"]:
+                prov_lines = [
+                    f"`{p.get('day_utc')}` → `{p.get('run_id')}` (`{str(p.get('package_digest') or '')[:12]}`)"
+                    for p in SYNC_STATUS["packages_in_active_window"]
+                ]
+                st.write("**Truy vết gói (Provenance):**", " · ".join(prov_lines))
+            if SYNC_STATUS["last_error_redacted"]:
+                st.error(f"Lỗi gần nhất: {SYNC_STATUS['last_error_redacted']}")
+
+
 def render_overview():
     if all_events:
         first_day = min(e["start_time_utc"][:10] for e in all_events)
         last_day = max(e["start_time_utc"][:10] for e in all_events)
         period = f"{first_day}  →  {last_day} · UTC"
     else:
-        period = "Chưa có sự kiện trong dữ liệu"
+        period = "Chưa có sự kiện trong dữ liệu (0 sự kiện hợp lệ)"
 
+    badge_kind = "DỮ LIỆU KHẢ DỤNG GẦN ĐÂY" if ACTIVE_DATASET.key.startswith("recent") else "DỮ LIỆU LỊCH SỬ"
     st.markdown(f"""
       <div class="ee-hero">
         <div class="ee-eyebrow">Environmental Event Intelligence / Vietnam</div>
         <h1>Từ dữ liệu môi trường<br/>đến sự kiện có thể truy vết.</h1>
         <p>Bản đồ không gian–thời gian · Bất thường PM2.5 · Cụm điểm nóng vệ tinh</p>
-        <span class="ee-badge">◉ DỮ LIỆU LỊCH SỬ &nbsp;·&nbsp; {text(period)}</span>
+        <span class="ee-badge">◉ {text(badge_kind)} &nbsp;·&nbsp; {text(period)}</span>
       </div>
     """, unsafe_allow_html=True)
 
@@ -442,7 +608,10 @@ def render_overview():
     a.metric("Tổng sự kiện", len(filtered))
     b.metric("AQ · OpenAQ", counts[AQ])
     c.metric("Fire · FIRMS", counts[FIRE])
-    d.metric("Độ mới dữ liệu nguồn", "Chưa có")
+    d.metric("Độ mới dữ liệu nguồn", FRESHNESS["kpi_headline"], delta=FRESHNESS["kpi_delta"], delta_color="off")
+
+    st.write("")
+    render_freshness_and_sync_panel()
 
     st.write("")
     left, right = st.columns([2.45, 1], gap="large")
@@ -596,8 +765,10 @@ def render_detail():
     info, evidence = st.columns([1, 1.55], gap="large")
     with info:
         st.markdown("**Panel diễn giải tự động**")
-        gemini_key = get_private_setting("GEMINI_API_KEY")
-        groq_key = get_private_setting("GROQ_API_KEY")
+        gemini_key, gemini_source, has_dual_gemini_keys = resolve_gemini_credentials(
+            secret_getter=lambda name: get_private_setting(name)
+        )
+        groq_key = resolve_groq_api_key(secret_getter=lambda name: get_private_setting(name))
         gemini_model = get_private_setting("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
         groq_model = get_private_setting("GROQ_MODEL", DEFAULT_GROQ_MODEL)
 
@@ -611,11 +782,21 @@ def render_detail():
                    "Hãy tắt tùy chọn nếu không muốn chia sẻ với nhà cung cấp thứ hai.")
 
         if not gemini_key:
-            st.warning("Chưa cấu hình GEMINI_API_KEY trong .streamlit/secrets.toml hoặc biến môi trường. Dashboard vẫn chạy bình thường.")
-        elif fallback_enabled and not groq_key:
-            st.info("Chưa cấu hình GROQ_API_KEY. Gemini vẫn chạy, nhưng không có dự phòng.")
+            st.warning("Chưa cấu hình GEMINI_API_KEY hoặc GOOGLE_API_KEY trong .streamlit/secrets.toml hoặc biến môi trường. Dashboard vẫn chạy bình thường.")
+        else:
+            if has_dual_gemini_keys:
+                st.caption(f"Đang dùng `{gemini_source}` (phát hiện cả GEMINI_API_KEY và GOOGLE_API_KEY trong môi trường/secrets).")
+            if fallback_enabled and not groq_key:
+                st.info("Chưa cấu hình GROQ_API_KEY. Gemini vẫn chạy, nhưng không có dự phòng.")
 
-        cache_key = (event_fingerprint(event), gemini_model, groq_model, fallback_enabled)
+        cache_key = (
+            ACTIVE_DATASET.key,
+            ACTIVE_EVENTS_SHA,
+            event_fingerprint(event),
+            gemini_model,
+            groq_model,
+            fallback_enabled,
+        )
         if "llm_explanations" not in st.session_state:
             st.session_state["llm_explanations"] = {}
 
@@ -623,12 +804,14 @@ def render_detail():
             "✦ Diễn giải tự động bằng LLM",
             type="primary",
             disabled=not bool(gemini_key),
-            use_container_width=True,
+            width="stretch",
             key="explain_event_gemini_groq",
         ):
-            if cache_key in st.session_state["llm_explanations"]:
+            cached = st.session_state["llm_explanations"].get(cache_key)
+            if cached is not None and getattr(cached, "is_complete", False):
                 st.info("Đang dùng diễn giải đã tạo trong phiên này; không gọi API lại. Xóa kết quả nếu muốn tạo mới.")
             else:
+                st.session_state["llm_explanations"].pop(cache_key, None)
                 try:
                     with st.spinner("Đang tổng hợp diễn giải từ dữ liệu Event..."):
                         result = explain_event(
@@ -639,14 +822,19 @@ def render_detail():
                             groq_model=groq_model,
                             allow_fallback=fallback_enabled,
                         )
-                    st.session_state["llm_explanations"][cache_key] = result
+                    if result.is_complete and result.finish_reason in ("STOP", "stop"):
+                        st.session_state["llm_explanations"][cache_key] = result
+                    else:
+                        st.warning("Phản hồi LLM chưa hoàn chỉnh nên không được đánh dấu thành công hoặc lưu cache.")
+                except LLMIncompleteResponseError as exc:
+                    st.warning(str(exc))
                 except LLMServiceError as exc:
                     st.error(str(exc))
                 except Exception:
                     st.error("Không thể diễn giải sự kiện. Kiểm tra model, mạng và API keys.")
 
         result = st.session_state["llm_explanations"].get(cache_key)
-        if result is not None:
+        if result is not None and getattr(result, "is_complete", False):
             st.caption(f"Đã diễn giải bằng **{result.provider} · {result.model}**"
                        + (" (chuyển dự phòng)" if result.used_fallback else ""))
             st.markdown(result.text)
@@ -654,7 +842,7 @@ def render_detail():
                 st.session_state["llm_explanations"].pop(cache_key, None)
                 st.rerun()
         else:
-            st.info("Chưa có diễn giải. Hãy bấm nút để gọi LLM khi cần.")
+            st.info("Chưa có diễn giải hợp lệ. Hãy bấm nút để gọi LLM khi cần.")
 
         with st.expander("Xem dữ liệu sẽ gửi tới nhà cung cấp LLM"):
             st.code(build_prompt(event), language="json")
