@@ -72,4 +72,20 @@ Each namespace writes `<sync_state_dir>/sync_state.json` atomically (`schema_ver
 - `source_provenance`: `bucket`, `remote_prefix`, `transport_mode`, `packages_in_active_window` (`day_utc`, `run_id`, `package_digest`, `git_commit`, `era5_region`, `firms_preferred_product`)
 - `freshness`: `last_poll_utc`, `last_successful_sync_utc`, `last_observed_remote_package`, `last_observed_remote_day_utc`, `last_sync_error`, `last_cycle_status`
 
-TASK 10F.5D can read `sync_state.json` (or call `src.events.cloud_sync.collect_status()`) read-only to render operational freshness, active rolling window provenance, and sync error banners without coupling UI logic to HF network calls.
+TASK 10F.5D reads `sync_state.json` (plus `heartbeat.json`) or calls `src.dashboard.services.operational_status` read-only to render operational freshness, active rolling window provenance, and live sync status without coupling UI logic to HF network calls.
+
+---
+
+## 5. Hugging Face Read-Only Authentication & Streamlit Secrets
+
+`src.events.cloud_sync.resolve_hf_read_token()` resolves credentials **strictly read-only** (it never reads `HF_WRITE_TOKEN`, never passes tokens as CLI arguments, and never prints tokens to logs or status output) in this exact precedence order:
+
+1. Explicit `token` argument (programmatic / offline unit test injection).
+2. Environment variable `HF_READ_TOKEN` (least-privilege read-only token).
+3. Environment variable `HF_TOKEN` (standard Hugging Face env var).
+4. Gitignored `.streamlit/secrets.toml` (`HF_READ_TOKEN`, then `HF_TOKEN`), parsed safely via Python stdlib `tomllib` by the external `cloud_sync` worker **without** moving HF bucket downloads or Event Detection into the Streamlit UI.
+5. Cached Hugging Face CLI login (`~/.cache/huggingface/token`, created via `hf auth login` when `token=None`).
+
+### Simplest Local Team Setup (After Cloning)
+- **Recommended:** Run `.\.venv\Scripts\python.exe -m huggingface_hub.commands.huggingface_cli login` (or `hf auth login`) once with a read-only HF account/token, OR place `HF_READ_TOKEN = "..."` inside the gitignored `.streamlit/secrets.toml` alongside optional LLM keys (see `.streamlit/secrets.toml.example`), OR export `$env:HF_READ_TOKEN` in the shell.
+- **Streamlit Community Cloud note:** On Streamlit Community Cloud, `.streamlit/secrets.toml` is injected into `st.secrets` inside an ephemeral single-container app (`streamlit run`), without long-running OS background daemons (`launch_system.ps1` / SQLite multi-writer locks). Direct cloud sync on Community Cloud would require a pre-start read-only sync step or read-only storage adapter; HF download + Event Detection remain outside interactive UI reruns.

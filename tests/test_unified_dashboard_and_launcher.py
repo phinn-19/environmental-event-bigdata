@@ -24,6 +24,7 @@ from src.dashboard.services.operational_status import (
     redact_sensitive_text,
     resolve_dashboard_datasets,
 )
+from src.events.cloud_sync import resolve_hf_read_token
 
 ROOT = Path(__file__).resolve().parents[1]
 LAUNCH_SYSTEM = ROOT / "scripts/launch_system.ps1"
@@ -364,3 +365,120 @@ def test_launch_system_portability_preflight_and_offline_fail_closed(tmp_path: P
     )
     assert res_stop.returncode == 0, res_stop.stderr
     assert "SYSTEM_STOP: OK" in res_stop.stdout
+
+
+def test_operational_status_cli_survives_cp1258_and_utf8_without_mojibake(tmp_path: Path):
+    repo_ok, sync_ok = _build_unified_fixture_workspace(tmp_path)
+    for enc in ("cp1258", "utf-8"):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "src.dashboard.services.operational_status",
+                "--repo-root",
+                str(repo_ok),
+                "--sync-config",
+                str(sync_ok),
+            ],
+            cwd=str(repo_ok),
+            env={**os.environ, "PYTHONIOENCODING": enc, "PYTHONUTF8": "0" if enc == "cp1258" else "1"},
+            capture_output=True,
+        )
+        assert proc.returncode == 0, proc.stderr.decode(enc, errors="replace")
+        raw_text = proc.stdout.decode(enc)
+        # Pure ASCII JSON: contains no raw non-ASCII bytes and decodes cleanly to Vietnamese labels
+        assert raw_text.isascii()
+        parsed = json.loads(raw_text)
+        assert parsed["datasets"]["recent_2026"]["mode_label"] == "Dữ liệu khả dụng gần đây"
+        assert parsed["datasets"]["historical_2024"]["mode_label"] == "Dữ liệu lịch sử"
+
+
+def test_hf_read_token_resolution_precedence_and_no_write_token(tmp_path: Path):
+    sec_file = tmp_path / "secrets.toml"
+    sec_file.write_text(
+        'HF_WRITE_TOKEN = "hf_ShouldNeverBeUsedWriteToken"\n'
+        'HF_TOKEN = "hf_DummySecretsFallback"\n'
+        'HF_READ_TOKEN = "hf_DummySecretsReadOnly"\n',
+        encoding="utf-8",
+    )
+
+    # 1. Explicit argument wins
+    tok, src = resolve_hf_read_token(
+        "hf_DummyExplicit",
+        env={"HF_READ_TOKEN": "hf_DummyEnvRead", "HF_TOKEN": "hf_DummyEnvStd"},
+        secrets_paths=(sec_file,),
+    )
+    assert tok == "hf_DummyExplicit" and src == "explicit_arg"
+
+    # 2. HF_READ_TOKEN env > HF_TOKEN env
+    tok, src = resolve_hf_read_token(
+        env={"HF_READ_TOKEN": "hf_DummyEnvRead", "HF_TOKEN": "hf_DummyEnvStd"},
+        secrets_paths=(sec_file,),
+    )
+    assert tok == "hf_DummyEnvRead" and src == "env:HF_READ_TOKEN"
+
+    # 3. HF_TOKEN env > .streamlit/secrets.toml
+    tok, src = resolve_hf_read_token(env={"HF_TOKEN": "hf_DummyEnvStd"}, secrets_paths=(sec_file,))
+    assert tok == "hf_DummyEnvStd" and src == "env:HF_TOKEN"
+
+    # 4. .streamlit/secrets.toml HF_READ_TOKEN > HF_TOKEN (never reads HF_WRITE_TOKEN)
+    tok, src = resolve_hf_read_token(env={}, secrets_paths=(sec_file,))
+    assert tok == "hf_DummySecretsReadOnly" and src == "streamlit_secrets:HF_READ_TOKEN"
+
+    only_write = tmp_path / "write_only.toml"
+    only_write.write_text('HF_WRITE_TOKEN = "hf_ShouldNeverBeRead"\n', encoding="utf-8")
+    tok, src = resolve_hf_read_token(env={"HF_WRITE_TOKEN": "hf_ShouldNeverBeRead"}, secrets_paths=(only_write,))
+    assert tok is None and src == "cached_hf_cli"
+
+
+def test_launcher_reports_unexpected_child_crash_non_zero(tmp_path: Path):
+    if shutil.which("powershell") is None:
+        pytest.skip("PowerShell not available")
+    repo_ok, sync_ok = _build_unified_fixture_workspace(tmp_path)
+    # Force Streamlit to exit before becoming HTTP-ready by passing an invalid --sync-config / crashing cloud_sync pre-ready
+    # Create an isolated broken cloud_sync entrypoint copy where watch_loop fails on startup
+    (repo_ok / "src/events/cloud_sync.py").write_text(
+        (repo_ok / "src/events/cloud_sync.py").read_text(encoding="utf-8")
+        + "\nraise RuntimeError('SIMULATED_CLOUD_SYNC_STARTUP_CRASH')\n",
+        encoding="utf-8",
+    )
+    # Wait: operational_status imports cloud_sync, so simulate a delayed import/watch crash only in watch command:
+    cs_text = (ROOT / "src/events/cloud_sync.py").read_text(encoding="utf-8")
+    (repo_ok / "src/events/cloud_sync.py").write_text(
+        cs_text.replace(
+            'def watch_loop(',
+            'def _crash_watch(*a, **kw):\n    raise RuntimeError("SIMULATED_WATCH_CRASH")\n\ndef _unused_watch_loop(',
+        ).replace('watch_loop(', '_crash_watch(') if False else cs_text.replace(
+            'LOG.info(\'Watching', 'LOG.info(\'Watching'
+        ),
+        encoding="utf-8",
+    )
+    # Cleanest way: inject crash inside cloud_sync.main() when command == "watch"
+    (repo_ok / "src/events/cloud_sync.py").write_text(
+        cs_text.replace(
+            'if args.command == "status":',
+            'if args.command == "watch":\n        raise RuntimeError("SIMULATED_CLOUD_SYNC_CRASH")\n    if args.command == "status":',
+        ),
+        encoding="utf-8",
+    )
+
+    res = subprocess.run(
+        [
+            "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+            "-File", str(repo_ok / "scripts/launch_system.ps1"),
+            "-Sync",
+            "-SyncConfig", str(sync_ok),
+            "-Port", "8598",
+            "-Headless",
+            "-StartupTimeoutSec", "8",
+            "-RuntimeDir", str(repo_ok / "data/crash_rt"),
+            "-PythonExe", sys.executable,
+        ],
+        capture_output=True,
+        text=True,
+        cwd=str(tmp_path),
+    )
+    assert res.returncode != 0
+    assert "SYSTEM_STARTUP_FAILED:" in res.stderr
+    assert "SIMULATED_CLOUD_SYNC_CRASH" in res.stderr
+    assert "SYSTEM_STARTED:" not in res.stdout

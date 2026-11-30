@@ -149,7 +149,7 @@ def discover_runs() -> list[dict]:
 mode = os.environ["DASH_MODE"]
 if mode == "list":
     runs = discover_runs()
-    print(json.dumps({"repo_root": str(repo_root), "runs": runs}, indent=2, ensure_ascii=False))
+    print(json.dumps({"repo_root": str(repo_root), "runs": runs}, indent=2, ensure_ascii=True))
     sys.exit(0)
 
 cfg_arg = Path(os.environ["DASH_CFG_PATH"])
@@ -160,7 +160,7 @@ if not cfg_arg.is_file():
         "error": f"Config file not found: {cfg_arg}",
         "config_path": str(cfg_arg),
         "available_runs": available,
-    }, ensure_ascii=False))
+    }, ensure_ascii=True))
     sys.exit(2)
 
 try:
@@ -171,7 +171,7 @@ except Exception as exc:
         "error": f"Invalid config ({cfg_arg}): {exc}",
         "config_path": str(cfg_arg),
         "available_runs": [],
-    }, ensure_ascii=False))
+    }, ensure_ascii=True))
     sys.exit(2)
 
 fixture_mode = os.environ.get("DASH_FIXTURE") == "1"

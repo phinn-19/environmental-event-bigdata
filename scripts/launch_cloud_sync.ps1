@@ -60,6 +60,15 @@ $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 
+function Format-ProcessArguments([string[]]$ArgList) {
+    $quoted = foreach ($a in $ArgList) {
+        if ($null -eq $a -or $a -eq "") { '""' }
+        elseif ($a -match '[\s"]') { '"' + ($a -replace '"', '\"') + '"' }
+        else { $a }
+    }
+    return ($quoted -join ' ')
+}
+
 function Resolve-RepoRelativePath {
     param([string]$InputPath)
     if ([System.IO.Path]::IsPathRooted($InputPath)) {
@@ -72,9 +81,28 @@ function Resolve-PythonExe {
     if ($PythonExe -ne "") {
         return $PythonExe
     }
-    $venvPy = Join-Path $RepoRoot ".venv\Scripts\python.exe"
-    if (Test-Path $venvPy) {
-        return $venvPy
+    $candidates = New-Object System.Collections.Generic.List[string]
+    $candidates.Add((Join-Path $RepoRoot ".venv\Scripts\python.exe"))
+    if ($env:VIRTUAL_ENV) {
+        $candidates.Add((Join-Path $env:VIRTUAL_ENV "Scripts\python.exe"))
+    }
+    $gitCmd = Get-Command git -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -ne $gitCmd) {
+        try {
+            $wtLines = & $gitCmd.Source -C $RepoRoot worktree list --porcelain 2>$null
+            foreach ($line in $wtLines) {
+                if ($line -like "worktree *") {
+                    $wtPath = $line.Substring(9).Trim()
+                    if ($wtPath) { $candidates.Add((Join-Path $wtPath ".venv\Scripts\python.exe")) }
+                }
+            }
+        } catch {}
+    }
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path -LiteralPath $c)) {
+            $null = & $c -c "import yaml, huggingface_hub" 2>$null
+            if ($LASTEXITCODE -eq 0) { return $c }
+        }
     }
     $cmd = Get-Command python -ErrorAction SilentlyContinue
     if ($null -ne $cmd) {
@@ -154,7 +182,7 @@ if ($Action -eq "Start") {
     if ($Background) {
         $logOut = Join-Path $RuntimeAbs "cloud_sync.stdout.log"
         $logErr = Join-Path $RuntimeAbs "cloud_sync.stderr.log"
-        $proc = Start-Process -FilePath $PythonExe -ArgumentList $pyArgs -WorkingDirectory $RepoRoot -PassThru -NoNewWindow -RedirectStandardOutput $logOut -RedirectStandardError $logErr
+        $proc = Start-Process -FilePath $PythonExe -ArgumentList (Format-ProcessArguments $pyArgs) -WorkingDirectory $RepoRoot -PassThru -NoNewWindow -RedirectStandardOutput $logOut -RedirectStandardError $logErr
         Write-Host "CLOUD_SYNC_STARTED_BACKGROUND: PID=$($proc.Id) RuntimeDir=$RuntimeAbs"
         exit 0
     }

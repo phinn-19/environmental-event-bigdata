@@ -277,6 +277,62 @@ def load_sync_config(config_path: Path, *, repo_root: Path = ROOT) -> SyncConfig
     )
 
 
+def resolve_hf_read_token(
+    explicit_token: str | None = None,
+    *,
+    env: dict[str, str] | os._Environ[str] | None = None,
+    secrets_paths: tuple[Path, ...] | None = None,
+    repo_root: Path = ROOT,
+) -> tuple[str | None, str]:
+    """Resolve strictly read-only Hugging Face credential without leaking token values.
+
+    Precedence (never reads HF_WRITE_TOKEN and never passes tokens via CLI args):
+      1. explicit_token argument (testing / programmatic injection)
+      2. Env var HF_READ_TOKEN (read-only scoped token)
+      3. Env var HF_TOKEN (standard HF token env var)
+      4. Gitignored .streamlit/secrets.toml (HF_READ_TOKEN, then HF_TOKEN via stdlib tomllib)
+      5. Cached HF CLI login (~/.cache/huggingface/token handled by huggingface_hub when token=None)
+    """
+    if explicit_token is not None:
+        clean = explicit_token.strip()
+        return (clean or None), ("explicit_arg" if clean else "cached_hf_cli")
+
+    env_map = os.environ if env is None else env
+    for key in ("HF_READ_TOKEN", "HF_TOKEN"):
+        val = (env_map.get(key) or "").strip()
+        if val:
+            return val, f"env:{key}"
+
+    try:
+        import tomllib
+    except ImportError:
+        tomllib = None
+
+    if tomllib is not None:
+        candidates = (
+            secrets_paths
+            if secrets_paths is not None
+            else (repo_root / ".streamlit" / "secrets.toml", Path.home() / ".streamlit" / "secrets.toml")
+        )
+        for spath in candidates:
+            if not spath.is_file():
+                continue
+            try:
+                doc = tomllib.loads(spath.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(doc, dict):
+                continue
+            for key in ("HF_READ_TOKEN", "HF_TOKEN"):
+                raw = doc.get(key)
+                if isinstance(raw, str):
+                    val = raw.strip()
+                    if val and not val.startswith(("DAN_", "YOUR_", "REPLACE_")):
+                        return val, f"streamlit_secrets:{key}"
+
+    return None, "cached_hf_cli"
+
+
 class HuggingFaceReadOnlyTransport:
     """Strictly read-only Hugging Face bucket transport (never writes or logs tokens)."""
 
@@ -289,9 +345,12 @@ class HuggingFaceReadOnlyTransport:
         get_info: Callable | None = None,
         list_tree: Callable | None = None,
         download: Callable | None = None,
+        secrets_paths: tuple[Path, ...] | None = None,
     ) -> None:
-        # Never expose HF_WRITE_TOKEN; only read explicit HF_READ_TOKEN / HF_TOKEN / cached login.
-        self._token = token if token is not None else (os.environ.get("HF_READ_TOKEN") or os.environ.get("HF_TOKEN") or None)
+        # Never expose HF_WRITE_TOKEN; follow documented read-only precedence cleanly.
+        self._token, self.credential_source = resolve_hf_read_token(
+            token, secrets_paths=secrets_paths
+        )
         self._get_info = get_info
         self._list_tree = list_tree
         self._download = download

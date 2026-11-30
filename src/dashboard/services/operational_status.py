@@ -526,7 +526,7 @@ def main(argv: list[str] | None = None) -> int:
             "cloud_sync_pid": sync_st["pid"],
         }
     summary["valid_dataset_count"] = valid_count
-    print(json.dumps(summary, indent=2, ensure_ascii=False, sort_keys=True))
+    print(json.dumps(summary, indent=2, ensure_ascii=True, sort_keys=True))
     return 0
 
 
