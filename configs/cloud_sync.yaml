@@ -26,13 +26,13 @@ namespaces:
     window_days: 1
     min_window_days: 1
     batch_prefix: hf-rolling
-    project_config: configs/project.yaml
-    staging_dir: data/cloud_sync/historical_2024/staging
-    verified_dir: data/cloud_sync/historical_2024/verified
-    adapter_state_dir: data/cloud_sync/historical_2024/adapter_state
-    batches_dir: data/curated_batches
-    events_dir: data/events
-    sync_state_dir: data/cloud_sync/historical_2024/state
+    project_config: data/operational_historical_2024/config/project.yaml
+    staging_dir: data/operational_historical_2024/cloud_sync/staging
+    verified_dir: data/operational_historical_2024/cloud_sync/verified
+    adapter_state_dir: data/operational_historical_2024/adapter_state
+    batches_dir: data/operational_historical_2024/curated_batches
+    events_dir: data/operational_historical_2024/events
+    sync_state_dir: data/operational_historical_2024/cloud_sync/state
   - name: recent_2026
     description: Recent 2026 HANOI bounded 2-day rolling operational namespace
     enabled: true

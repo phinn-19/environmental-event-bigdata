@@ -1,15 +1,31 @@
-# Environmental Event Big Data — Foundation v1.1
+# Environmental Event Big Data — Operational v1.0.1
 
-**Đề tài:** Xây dựng hệ thống thu thập, tích hợp và phân tích sự kiện môi trường từ dữ liệu quan trắc, khí tượng và viễn thám tại Việt Nam.
+**Đề tài:** Xây dựng hệ thống thu thập, tích hợp và phân tích sự kiện môi trường từ dữ liệu quan trắc (OpenAQ), khí tượng (ERA5) và viễn thám (NASA FIRMS) tại Việt Nam.
 
-**Trạng thái bản bàn giao người 3:** có các module ingestion/processing/event/dashboard và lớp tự động hóa Event theo snapshot. Chưa kiểm chứng end-to-end dữ liệu thật hoặc tích hợp lịch chạy raw-to-silver. Các contract v1/v1.1 vẫn cần nhóm duyệt.
-
-**Chạy Event Detection tự động:** xem [hướng dẫn người 3](docs/MEMBER3_AUTOMATION.md), [hướng dẫn chạy E2E local](docs/local_e2e_runbook.md) (`scripts/run_e2e_local.ps1`), và [adapter HF đa ngày](docs/cloud_handoff_adapter.md). Lệnh `python -m src.events.cli watch` nhận snapshot đã công bố từ người 2; `python -m src.processing.cli run-curated --batch-id ... --sequence ...` tạo snapshot từ Silver hoàn chỉnh. Không dùng `main.py run` cho luồng này.
-
-## Quick start — Windows PowerShell (Python 3.12.x)
+## Khởi động nhanh bằng một lệnh (One-Command Startup)
 
 ```powershell
-cd C:\Users\Admin\environmental-event-bigdata
+# 1. Mở Unified Dashboard (offline với dữ liệu đã lưu — mặc định ưu tiên dữ liệu gần đây, chuyển Recent/Historical ngay trên UI)
+.\scripts\launch_system.ps1
+
+# 2. Mở Unified Dashboard kèm tự động đồng bộ read-only từ Hugging Face (một lệnh cho cả Cloud Sync + Dashboard)
+.\scripts\launch_system.ps1 -Sync
+
+# 3. Kiểm tra trạng thái tiến trình, độ mới dữ liệu & preflight
+.\scripts\launch_system.ps1 -Action Status
+.\scripts\launch_system.ps1 -ValidateOnly
+
+# 4. Dừng sạch (nhấn Ctrl+C hoặc chạy lệnh Stop từ terminal khác)
+.\scripts\launch_system.ps1 -Action Stop
+```
+
+> **Lưu ý khi clone repository mới:** Repository không commit dữ liệu `data/` hay credentials/API keys. Khi clone mới cần cài `.venv` (`pip install -e ".[dashboard,test]"`, thêm `pyarrow` cho chế độ local hoặc dùng Docker Linux Spark image) và chạy `.\scripts\launch_system.ps1 -Sync` (với quyền HF read-only hợp lệ) hoặc bootstrap dữ liệu trước khi chạy offline. Không tự fallback sang synthetic fixtures và không tự gọi LLM API.
+
+Xem thêm: [Cloud Sync Service](docs/cloud_sync_service.md), [Local E2E Runbook](docs/local_e2e_runbook.md), [Cloud Handoff Adapter](docs/cloud_handoff_adapter.md), và [Automation Người 3](docs/MEMBER3_AUTOMATION.md).
+
+## Quick start — Development & Tests (Windows PowerShell, Python 3.12.x)
+
+```powershell
 .\.venv\Scripts\python.exe -m pip install -e .
 .\.venv\Scripts\python.exe main.py doctor
 .\.venv\Scripts\python.exe main.py mock-run

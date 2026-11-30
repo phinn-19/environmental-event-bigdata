@@ -1352,6 +1352,42 @@ def collect_status(cfg: SyncConfig, *, namespace_filter: str | None = None) -> d
     return out
 
 
+def _write_watch_heartbeat(
+    cfg: SyncConfig,
+    *,
+    namespace_filter: str | None,
+    transport_name: str,
+    interval_s: float,
+    running: bool,
+    phase: str,
+    started_at_utc: str,
+    last_error: str | None = None,
+) -> None:
+    """Write atomic process heartbeat for honest Dashboard liveness checks."""
+    pid = os.getpid()
+    ts = now()
+    for ns in cfg.namespaces:
+        if not ns.enabled or (namespace_filter is not None and ns.name != namespace_filter):
+            continue
+        payload = {
+            "schema_version": "cloud_sync_heartbeat_v1",
+            "namespace": ns.name,
+            "pid": pid,
+            "running": bool(running),
+            "phase": phase,
+            "interval_seconds": interval_s,
+            "started_at_utc": started_at_utc,
+            "heartbeat_utc": ts,
+            "stopped_at_utc": None if running else ts,
+            "transport_mode": transport_name,
+            "last_error": last_error,
+        }
+        try:
+            atomic_json(ns.sync_state_dir / "heartbeat.json", payload)
+        except OSError:
+            pass
+
+
 def watch_loop(
     cfg: SyncConfig,
     transport: RemoteTransport,
@@ -1371,6 +1407,7 @@ def watch_loop(
 
     stopper = stop_event or threading.Event()
     installed_handlers: dict[int, Any] = {}
+    started_utc = now()
 
     if threading.current_thread() is threading.main_thread():
         def _handle_stop(signum, frame):
@@ -1388,20 +1425,46 @@ def watch_loop(
 
     history: list[dict[str, Any]] = []
     cycles = 0
+    _write_watch_heartbeat(
+        cfg, namespace_filter=namespace_filter, transport_name=transport.transport_name,
+        interval_s=interval, running=True, phase="STARTING", started_at_utc=started_utc,
+    )
     try:
         while not stopper.is_set():
             if stop_file is not None and stop_file.exists():
                 LOG.info("Stop file detected (%s); exiting watch loop cleanly", stop_file)
                 break
+            _write_watch_heartbeat(
+                cfg, namespace_filter=namespace_filter, transport_name=transport.transport_name,
+                interval_s=interval, running=True, phase="SYNCING", started_at_utc=started_utc,
+            )
+            cycle_phase = "IDLE"
+            cycle_err: str | None = None
             try:
                 res = run_sync_cycle(cfg, transport, mode="once", engine=engine, namespace_filter=namespace_filter)
                 history.append(res)
+                statuses = [v.get("status", "") for v in res.get("namespaces", {}).values()]
+                if any(s in ("ERROR", "BLOCKED") for s in statuses):
+                    cycle_phase = "BLOCKED_ERROR"
+                elif any(s == "SYNCED" for s in statuses):
+                    cycle_phase = "IDLE"
+                else:
+                    cycle_phase = "IDLE"
                 if on_cycle is not None:
                     on_cycle(res)
             except ConcurrentWriterError as exc:
+                cycle_phase = "LOCKED"
+                cycle_err = str(exc)[:200]
                 LOG.warning("Cycle skipped due to concurrent writer lock: %s", exc)
             except Exception as exc:
+                cycle_phase = "ERROR"
+                cycle_err = f"{type(exc).__name__}: {str(exc)[:200]}"
                 LOG.exception("Sync cycle failed (%s); will retry on next poll", type(exc).__name__)
+            _write_watch_heartbeat(
+                cfg, namespace_filter=namespace_filter, transport_name=transport.transport_name,
+                interval_s=interval, running=True, phase=cycle_phase, started_at_utc=started_utc,
+                last_error=cycle_err,
+            )
             cycles += 1
             if max_cycles is not None and cycles >= max_cycles:
                 break
@@ -1409,6 +1472,10 @@ def watch_loop(
                 break
             stopper.wait(timeout=interval)
     finally:
+        _write_watch_heartbeat(
+            cfg, namespace_filter=namespace_filter, transport_name=transport.transport_name,
+            interval_s=interval, running=False, phase="STOPPED", started_at_utc=started_utc,
+        )
         for sig, prev in installed_handlers.items():
             try:
                 signal.signal(sig, prev)
