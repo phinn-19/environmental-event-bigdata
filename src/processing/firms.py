@@ -96,7 +96,11 @@ def build_silver(spark, root: Path, data_root="data"):
     """Convert verified FIRMS CSVs into Silver Parquet."""
 
     groups, input_rows = verified_firms_files(root, data_root)
+    return _build_silver_verified(spark, root, data_root, groups, input_rows)
 
+
+def _build_silver_verified(spark, root, data_root, groups, input_rows):
+    """Internal transform; caller must verify source bytes and scope first."""
     output = root / data_root / "silver/fire_hotspots"
 
     if output.exists():

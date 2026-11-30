@@ -35,6 +35,7 @@ from src.dashboard.services.llm_service import (
     resolve_gemini_credentials,
     resolve_groq_api_key,
 )
+from src.dashboard.services.daily_archive import load_daily_archive
 from src.dashboard.services.operational_status import (
     DatasetOption,
     inspect_dataset_events_state,
@@ -304,7 +305,7 @@ def show_event_card(event, i):
       <div class="ee-item">
         <div class="ee-item-head">
           <span class="ee-type" style="color:{accent}">{text(SHORT_LABELS[event['event_type']])}</span>
-          <span>{text(event['region_id'])}</span>
+          <span>Vùng xử lý: {text(event['region_id'])}</span>
         </div>
         <b>{text(brief_metric(event))}</b>
         <p>{text(date_label(event['start_time_utc']))} · Mức độ: {text(event['severity'])}</p>
@@ -339,6 +340,18 @@ def show_weather(event):
     d.metric("Mưa 1 giờ", fmt(weather.get("precipitation_mm_1h"), "mm"))
     st.caption(f"Phương pháp: {weather['context_method']}. Dữ liệu đồng thời không chứng minh quan hệ nhân quả.")
 
+
+# Optional isolated bulk archive view; operational datasets remain unchanged.
+BULK_PREVIEW_DB = Path(os.environ.get("N07_BULK_PREVIEW_DB") or
+                       (Path.home() / "Downloads" / "N07-historical-archive" / "n07-isolated-preview.sqlite3"))
+if BULK_PREVIEW_DB.is_file() or os.environ.get("N07_BULK_PREVIEW_DB"):
+    with st.sidebar:
+        bulk_mode = st.radio("Kho dữ liệu", ["Vận hành hiện tại", "Historical Bulk Preview"],
+                             key="n07_archive_mode")
+    if bulk_mode == "Historical Bulk Preview":
+        from src.dashboard.bulk_preview_page import render_bulk_preview
+        render_bulk_preview(st, BULK_PREVIEW_DB)
+        st.stop()
 
 # ------------------------------ SIDEBAR -------------------------------- #
 
@@ -408,6 +421,8 @@ def current_signature():
     return (
         ACTIVE_DATASET.key,
         _safe_sha(EVENTS_FILE),
+        _safe_sha(ACTIVE_DATASET.events_dir / "checkpoint.json"),
+        _safe_sha(ACTIVE_DATASET.adapter_state_dir / "ledger.json" if ACTIVE_DATASET.adapter_state_dir else None),
         _safe_sha(sync_state_file),
         _safe_sha(heartbeat_file),
     )
@@ -447,6 +462,31 @@ if DATASET_STATE["state"] in ("MISSING", "INVALID"):
     st.stop()
 
 all_events = DATASET_STATE["events"]
+DAILY_ARCHIVE = None
+if (ACTIVE_DATASET.key.startswith("historical") and ACTIVE_DATASET.window_days == 1
+        and ACTIVE_DATASET.adapter_state_dir is not None
+        and (ACTIVE_DATASET.adapter_state_dir / "ledger.json").is_file()):
+    def reset_archive_filters():
+        for key in ("filter_start_date", "filter_end_date", "event_id", "event_picker"):
+            st.session_state.pop(key, None)
+        st.session_state["all_event_dates"] = True
+        st.session_state["replay_enabled"] = False
+        st.session_state["page"] = HOME
+
+    with st.sidebar:
+        use_archive = st.checkbox("Xem kho lịch sử theo ngày", value=True, key="daily_archive_enabled", on_change=reset_archive_filters)
+    if use_archive:
+        try:
+            DAILY_ARCHIVE = load_daily_archive(ACTIVE_DATASET.events_dir, ACTIVE_DATASET.adapter_state_dir)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            st.error("Kho lịch sử chưa đọc được hoặc không nhất quán. Bỏ chọn kho lịch sử để xem snapshot hiện hành; không tự bỏ qua ngày lỗi.")
+            st.stop()
+        all_events = DAILY_ARCHIVE["events"]
+        ACTIVE_EVENTS_SHA = DAILY_ARCHIVE["sha256"]
+        with st.expander("Phạm vi kho lịch sử đã xử lý (UTC)", expanded=True):
+            st.caption("Mỗi ngày dùng snapshot một ngày đã commit mới nhất. Không gộp cụm qua nửa đêm; ngày không có trong bảng là chưa có snapshot, không phải 0 sự kiện.")
+            st.write(f"Số ngày đã xử lý: {len(DAILY_ARCHIVE['coverage'])}")
+            st.dataframe(pd.DataFrame(DAILY_ARCHIVE["coverage"])[["day_utc", "event_count", "batch_id"]], hide_index=True)
 FRESHNESS = load_freshness_summary(ACTIVE_DATASET, all_events)
 
 with st.sidebar:
@@ -459,14 +499,19 @@ with st.sidebar:
         key="filter_types",
     )
     regions = sorted({e["region_id"] for e in all_events})
-    selected_regions = st.multiselect("Khu vực", options=regions, default=regions, key="filter_regions")
+    selected_regions = st.multiselect("Vùng xử lý (region_id)", options=regions, default=regions, key="filter_regions")
+    st.caption("Vùng xử lý không phải địa giới thực tế của sự kiện; xem tọa độ trên bản đồ.")
     severities = sorted({e["severity"] for e in all_events})
     selected_severities = st.multiselect("Mức độ", options=severities, default=severities, key="filter_severities")
 
     all_dates = st.checkbox("Hiển thị toàn bộ ngày (tự nhận ngày mới)", value=True, key="all_event_dates")
-    if all_events and not all_dates:
-        minimum_date = min(parse_utc(e["start_time_utc"]).date() for e in all_events)
-        maximum_date = max(parse_utc(e["end_time_utc"]).date() for e in all_events)
+    if (all_events or DAILY_ARCHIVE) and not all_dates:
+        if DAILY_ARCHIVE:
+            minimum_date = date.fromisoformat(DAILY_ARCHIVE["coverage"][0]["day_utc"])
+            maximum_date = date.fromisoformat(DAILY_ARCHIVE["coverage"][-1]["day_utc"])
+        else:
+            minimum_date = min(parse_utc(e["start_time_utc"]).date() for e in all_events)
+            maximum_date = max(parse_utc(e["end_time_utc"]).date() for e in all_events)
         start_date = st.date_input("Từ ngày · UTC", value=minimum_date,
                                    min_value=minimum_date, max_value=maximum_date,
                                    key="filter_start_date")
@@ -485,7 +530,7 @@ with st.sidebar:
         st.write("**Chế độ:**", ACTIVE_DATASET.mode_label)
         st.write("**Cloud Sync:**", SYNC_STATUS["state_label"])
         st.write("**Event JSON:**", "Hợp lệ (rỗng)" if DATASET_STATE["state"] == "VALID_EMPTY" else "Hợp lệ")
-        st.write("**Số event trong file:**", len(all_events))
+        st.write("**Số event trong kho đang xem:**", len(all_events))
         if SYNC_STATUS["last_verified_sequence"]:
             st.write("**Sequence xác minh:**", SYNC_STATUS["last_verified_sequence"])
         written = datetime.fromtimestamp(EVENTS_FILE.stat().st_mtime, tz=timezone.utc)
@@ -520,7 +565,9 @@ def render_freshness_and_sync_panel():
                 " *(thời điểm xử lý cục bộ, không phải thời điểm quan trắc)*"
             )
             st.write(f"- **Khung sự kiện Dashboard:** `{win_str}`")
-            if win["is_bounded_rolling_window"]:
+            if DAILY_ARCHIVE is not None:
+                st.caption("Kho lịch sử theo ngày đã commit; trạng thái Sync bên dưới vẫn mô tả cửa sổ hiện hành. Chưa phải toàn bộ Raw Lake.")
+            elif win["is_bounded_rolling_window"]:
                 st.caption(
                     f"Cửa sổ cuốn giới hạn `{win['window_days']}` ngày (`{', '.join(win['active_window_days'])}`); "
                     "không phải toàn bộ kho lịch sử 2021–2025."
@@ -702,7 +749,7 @@ def render_detail():
     section_heading("01 / Thông tin sự kiện", "Contract-compliant event")
     meta = [
         ("Loại sự kiện", LABELS[event["event_type"]]),
-        ("Khu vực", event["region_id"]),
+        ("Vùng xử lý (region_id)", event["region_id"]),
         ("Bắt đầu", date_label(event["start_time_utc"])),
         ("Kết thúc", date_label(event["end_time_utc"])),
         ("Mức độ", event["severity"]),
