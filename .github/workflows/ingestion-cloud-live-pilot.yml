@@ -76,6 +76,7 @@ jobs:
           fi
           python -m src.ingestion.cloud_restore \
             --bucket CourseworkBigData/env-event-lake --prefix lake/v1 \
+            --scope-source openaq --scope-day 2024-11-05 \
             --approve-download --max-bytes 8388608
       - name: Preview exactly one source/day, fail closed on HOLD
         shell: bash
