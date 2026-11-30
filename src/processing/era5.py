@@ -223,10 +223,15 @@ def decode_to_csv(verified, csv_path):
 
 
 def build_silver(spark, root, data_root):
+    verified = verified_files(root, data_root)
+    return _build_silver_verified(spark, root, data_root, verified)
+
+
+def _build_silver_verified(spark, root, data_root, verified):
+    """Internal transform; caller must verify source bytes and scope first."""
     output = root / data_root / "silver/weather_hourly"
     if output.exists():
         raise FileExistsError(f"Silver output already exists: {output}")
-    verified = verified_files(root, data_root)
 
     # Stage decoded observations on disk rather than accumulating all GRIB hours in driver memory.
     with tempfile.TemporaryDirectory(prefix="era5_decode_") as tmp:
