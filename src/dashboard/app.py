@@ -27,14 +27,19 @@ from src.events.handoff import sha
 from src.dashboard.services.llm_service import (
     DEFAULT_GEMINI_MODEL,
     DEFAULT_GROQ_MODEL,
+    LLMIncompleteResponseError,
     LLMServiceError,
     build_prompt,
     event_fingerprint,
     explain_event,
+    resolve_gemini_credentials,
+    resolve_groq_api_key,
 )
 
 
-CONFIG = validate_config(ROOT / os.environ.get("EVENT_PROJECT_CONFIG", "configs/project.yaml"))
+CONFIG_ENV_VALUE = os.environ.get("EVENT_PROJECT_CONFIG", "configs/project.yaml")
+CONFIG_PATH = (ROOT / CONFIG_ENV_VALUE).resolve()
+CONFIG = validate_config(CONFIG_PATH)
 EVENTS_FILE = ROOT / CONFIG["storage"]["events"] / "events.json"
 if os.environ.get("EVENT_DASHBOARD_FIXTURE") == "1":
     EVENTS_FILE = ROOT / CONFIG["storage"]["demo"] / "events_synthetic_pipeline.json"
@@ -278,7 +283,7 @@ def show_map(events, dark: bool, height=470, detail=False):
                       "fontSize": "12px", "padding": "10px", "borderRadius": "8px"},
         },
     )
-    st.pydeck_chart(deck, height=height, use_container_width=True)
+    st.pydeck_chart(deck, height=height, width="stretch")
     st.markdown(
         '<div class="ee-legend">'
         '<span><i class="ee-dot" style="background:#20B7C6"></i>OpenAQ · CLKK</span>'
@@ -304,14 +309,14 @@ def show_event_card(event, i):
     """, unsafe_allow_html=True)
     st.button("Xem chi tiết ↗", key=f"card_{i}_{event['event_id']}",
               on_click=open_event, args=(event["event_id"],),
-              use_container_width=True)
+              width="stretch")
 
 
 def show_evidence(event):
     ids = event["evidence_ids"]
     if ids:
         st.dataframe(pd.DataFrame({"Evidence ID": ids}),
-                     hide_index=True, use_container_width=True)
+                     hide_index=True, width="stretch")
     else:
         st.info("Sự kiện chưa có evidence IDs.")
     st.caption("Event JSON chứa mã bằng chứng. Muốn xem quan trắc gốc, thời điểm và ngưỡng từng mẫu cần nối bảng curated/evidence lookup.")
@@ -373,7 +378,13 @@ try:
     all_events = load_events()
 except Exception as exc:
     st.warning(f"Đang chờ Event JSON hợp lệ: {exc}")
+    st.caption(f"Config đang dùng: {CONFIG_PATH}")
     st.code(str(EVENTS_FILE))
+    st.info(
+        "Các lượt benchmark/E2E lưu Event JSON theo thư mục run riêng. "
+        "Hãy khởi động qua `scripts/launch_dashboard.ps1 -ListAvailableRuns` rồi truyền `-ConfigPath <run>/configs/project.dashboard.yaml` "
+        "(hoặc đặt biến môi trường `EVENT_PROJECT_CONFIG`). Dashboard không tự chuyển sang dữ liệu synthetic."
+    )
     st.stop()
 
 with st.sidebar:
@@ -596,8 +607,10 @@ def render_detail():
     info, evidence = st.columns([1, 1.55], gap="large")
     with info:
         st.markdown("**Panel diễn giải tự động**")
-        gemini_key = get_private_setting("GEMINI_API_KEY")
-        groq_key = get_private_setting("GROQ_API_KEY")
+        gemini_key, gemini_source, has_dual_gemini_keys = resolve_gemini_credentials(
+            secret_getter=lambda name: get_private_setting(name)
+        )
+        groq_key = resolve_groq_api_key(secret_getter=lambda name: get_private_setting(name))
         gemini_model = get_private_setting("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
         groq_model = get_private_setting("GROQ_MODEL", DEFAULT_GROQ_MODEL)
 
@@ -611,9 +624,12 @@ def render_detail():
                    "Hãy tắt tùy chọn nếu không muốn chia sẻ với nhà cung cấp thứ hai.")
 
         if not gemini_key:
-            st.warning("Chưa cấu hình GEMINI_API_KEY trong .streamlit/secrets.toml hoặc biến môi trường. Dashboard vẫn chạy bình thường.")
-        elif fallback_enabled and not groq_key:
-            st.info("Chưa cấu hình GROQ_API_KEY. Gemini vẫn chạy, nhưng không có dự phòng.")
+            st.warning("Chưa cấu hình GEMINI_API_KEY hoặc GOOGLE_API_KEY trong .streamlit/secrets.toml hoặc biến môi trường. Dashboard vẫn chạy bình thường.")
+        else:
+            if has_dual_gemini_keys:
+                st.caption(f"Đang dùng `{gemini_source}` (phát hiện cả GEMINI_API_KEY và GOOGLE_API_KEY trong môi trường/secrets).")
+            if fallback_enabled and not groq_key:
+                st.info("Chưa cấu hình GROQ_API_KEY. Gemini vẫn chạy, nhưng không có dự phòng.")
 
         cache_key = (event_fingerprint(event), gemini_model, groq_model, fallback_enabled)
         if "llm_explanations" not in st.session_state:
@@ -623,12 +639,14 @@ def render_detail():
             "✦ Diễn giải tự động bằng LLM",
             type="primary",
             disabled=not bool(gemini_key),
-            use_container_width=True,
+            width="stretch",
             key="explain_event_gemini_groq",
         ):
-            if cache_key in st.session_state["llm_explanations"]:
+            cached = st.session_state["llm_explanations"].get(cache_key)
+            if cached is not None and getattr(cached, "is_complete", False):
                 st.info("Đang dùng diễn giải đã tạo trong phiên này; không gọi API lại. Xóa kết quả nếu muốn tạo mới.")
             else:
+                st.session_state["llm_explanations"].pop(cache_key, None)
                 try:
                     with st.spinner("Đang tổng hợp diễn giải từ dữ liệu Event..."):
                         result = explain_event(
@@ -639,14 +657,19 @@ def render_detail():
                             groq_model=groq_model,
                             allow_fallback=fallback_enabled,
                         )
-                    st.session_state["llm_explanations"][cache_key] = result
+                    if result.is_complete and result.finish_reason in ("STOP", "stop"):
+                        st.session_state["llm_explanations"][cache_key] = result
+                    else:
+                        st.warning("Phản hồi LLM chưa hoàn chỉnh nên không được đánh dấu thành công hoặc lưu cache.")
+                except LLMIncompleteResponseError as exc:
+                    st.warning(str(exc))
                 except LLMServiceError as exc:
                     st.error(str(exc))
                 except Exception:
                     st.error("Không thể diễn giải sự kiện. Kiểm tra model, mạng và API keys.")
 
         result = st.session_state["llm_explanations"].get(cache_key)
-        if result is not None:
+        if result is not None and getattr(result, "is_complete", False):
             st.caption(f"Đã diễn giải bằng **{result.provider} · {result.model}**"
                        + (" (chuyển dự phòng)" if result.used_fallback else ""))
             st.markdown(result.text)
@@ -654,7 +677,7 @@ def render_detail():
                 st.session_state["llm_explanations"].pop(cache_key, None)
                 st.rerun()
         else:
-            st.info("Chưa có diễn giải. Hãy bấm nút để gọi LLM khi cần.")
+            st.info("Chưa có diễn giải hợp lệ. Hãy bấm nút để gọi LLM khi cần.")
 
         with st.expander("Xem dữ liệu sẽ gửi tới nhà cung cấp LLM"):
             st.code(build_prompt(event), language="json")
