@@ -1,0 +1,5 @@
+gunicorn==23.0.0
+huggingface-hub>=0.32,<3
+google-genai>=1,<2
+groq>=0.20,<2
+PyYAML>=6,<7

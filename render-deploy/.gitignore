@@ -1,0 +1,5 @@
+snapshot/
+__pycache__/
+*.zip
+*.sqlite3
+.env
